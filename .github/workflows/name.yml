@@ -29,11 +29,11 @@ jobs:
         run: ./gradlew testDebugUnitTest --no-daemon
 
       - name: Build unsigned release
-        if: github.repository == 'Erech14/FreeMusical-private' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'Erech14/FreeMusical' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Transfer unsigned APK to signing job
-        if: github.repository == 'Erech14/FreeMusical-private' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'Erech14/FreeMusical' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-apk
@@ -44,7 +44,7 @@ jobs:
 
   sign:
     needs: build
-    if: github.repository == 'Erech14/FreeMusical-private' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.repository == 'Erech14/FreeMusical' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: android-signing

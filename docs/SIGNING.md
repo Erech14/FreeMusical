@@ -78,7 +78,7 @@ $ANDROID_HOME/build-tools/<version>/apksigner verify --print-certs \
 
 ## Подпись в GitHub Actions
 
-В `Erech14/FreeMusical-private` каждый push в `main` запускает Android CI Build.
+В `Erech14/FreeMusical` каждый push в `main` запускает Android CI Build. Приватный `Erech14/FreeMusical-private` также сохраняет собственную подпись тем же сертификатом.
 Для ручной сборки выберите Actions → Android CI Build → Run workflow → main.
 После успешной проверки скачайте артефакт **release-apk** и извлеките `app-release.apk`.
 Срок хранения артефакта составляет 14 дней. Для обновления установленной release-версии
@@ -89,7 +89,7 @@ $ANDROID_HOME/build-tools/<version>/apksigner verify --print-certs \
 Она проверяет идентификатор пакета и SHA-256 сертификата FreeMusical перед выгрузкой.
 Для pull request запускаются только JVM-тесты (`testDebugUnitTest`) без сборки APK.
 
-Окружение GitHub Actions `android-signing` разрешено только для ветки `main`.
+В каждом репозитории отдельное окружение GitHub Actions `android-signing` разрешено только для ветки `main`.
 В нём хранятся секреты `KEYSTORE_BASE64` (содержимое файла .p12 в Base64),
 `KEY_ALIAS`, `STORE_PASSWORD` и `KEY_PASSWORD`. Храните резервную копию ключа
 и паролей отдельно от GitHub. Не добавляйте их в Git, логи и артефакты.
