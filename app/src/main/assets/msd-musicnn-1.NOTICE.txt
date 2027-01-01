@@ -1,0 +1,15 @@
+MSD MusiCNN, model version 1 (2020)
+Pablo Alonso, Music Technology Group, Universitat Pompeu Fabra.
+Original model and metadata: https://essentia.upf.edu/models/feature-extractors/musicnn/msd-musicnn-1.json
+MTG model licensing: https://essentia.upf.edu/models.html
+
+The bundled model is the AudioMuse-AI ONNX conversion. It exposes the
+200-dimensional model/dense/BiasAdd embedding in place of tag predictions.
+Conversion release: https://github.com/NeptuneHub/AudioMuse-AI/releases/tag/v2.0.0-model
+FreeMusical bundles this conversion without further modification.
+SHA-256: e9347e05e34e203ee09684cd2cc7b077e84042766fcd908a46abc73bc62a8d97
+
+Model weights and their ONNX adaptation are distributed under
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International.
+License: https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+For commercial use, seek a license from MTG/UPF.

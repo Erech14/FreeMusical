@@ -1,8 +1,10 @@
 package com.example.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -11,13 +13,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -26,9 +29,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import com.example.ui.theme.AuroraBackground
+import com.example.ui.theme.glassPalette
+import com.example.ui.theme.solidSurface
+import com.example.ui.components.RotatingVinyl
+import com.example.ui.theme.glassSurface
 
-private val Accent = Color(0xFF00F5D4)
-private val PrimaryGreen = Color(0xFF118270)
 
 /**
  * One slide of the first-launch onboarding wizard.
@@ -77,19 +83,13 @@ private fun onboardingPages(): List<OnboardingPage> = listOf(
         )
     ),
     OnboardingPage(
-        icon = Icons.Default.QueueMusic,
+        icon = Icons.AutoMirrored.Filled.QueueMusic,
         titleKey = "onb_playlists_title",
         descKey = "onb_playlists_desc",
         bulletKeys = listOf(
             "onb_playlists_b1", "onb_playlists_b2", "onb_playlists_b3",
             "onb_playlists_b4", "onb_playlists_b5"
         )
-    ),
-    OnboardingPage(
-        icon = Icons.Default.CloudDownload,
-        titleKey = "onb_server_title",
-        descKey = "onb_server_desc",
-        bulletKeys = listOf("onb_server_b1", "onb_server_b2", "onb_server_b3", "onb_server_b4")
     ),
     OnboardingPage(
         icon = Icons.Default.Settings,
@@ -111,39 +111,36 @@ fun OnboardingScreen(
     language: String,
     isDark: Boolean,
     onFinish: () -> Unit,
+    onBackRequest: () -> Unit = onFinish,
     modifier: Modifier = Modifier
 ) {
+    BackHandler(onBack = onBackRequest)
     val pages = remember { onboardingPages() }
     val pagerState = rememberPagerState(pageCount = { pages.size })
     val scope = rememberCoroutineScope()
 
-    val contentColor = if (isDark) Color.White else Color(0xFF111115)
-    val secondaryColor = if (isDark) Color(0xFFB8B8C0) else Color(0xFF4A4A52)
-    val cardColor = if (isDark) Color.White.copy(alpha = 0.06f) else Color(0xFFF2F4F7)
-    val cardBorder = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.08f)
-
-    val backgroundBrush = remember(isDark) {
-        val colors = if (isDark) {
-            listOf(Color(0xFF171329), Color(0xFF0B2B28))
-        } else {
-            listOf(Color.White, Color(0xFFF2F4F7))
-        }
-        Brush.linearGradient(colors)
-    }
+    val glass = glassPalette(isDark)
+    val contentColor = glass.textPrimary
+    val secondaryColor = glass.textSecondary
 
     val currentPage = pagerState.currentPage
     val isLast = currentPage == pages.lastIndex
+    val accent = glass.accent
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(backgroundBrush)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { /* consume taps so they don't leak to the UI under onboarding */ }
             .testTag("onboarding_screen")
     ) {
+        AuroraBackground(isDark = isDark, modifier = Modifier.fillMaxSize())
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .systemBarsPadding()
+                .safeDrawingPadding()
         ) {
             // Top bar: progress hint + "Skip"
             Row(
@@ -183,10 +180,9 @@ fun OnboardingScreen(
                 OnboardingPageContent(
                     page = pages[pageIndex],
                     language = language,
+                    isDark = isDark,
                     contentColor = contentColor,
-                    secondaryColor = secondaryColor,
-                    cardColor = cardColor,
-                    cardBorder = cardBorder
+                    secondaryColor = secondaryColor
                 )
             }
 
@@ -207,9 +203,7 @@ fun OnboardingScreen(
                             .width(if (selected) 24.dp else 8.dp)
                             .clip(CircleShape)
                             .background(
-                                if (selected) Accent
-                                else if (isDark) Color.White.copy(alpha = 0.25f)
-                                else Color.Black.copy(alpha = 0.15f)
+                                if (selected) accent else glass.uncheckedTrack
                             )
                     )
                 }
@@ -224,26 +218,18 @@ fun OnboardingScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (currentPage > 0) {
-                    OutlinedButton(
+                    GlassActionButton(
+                        text = Strings.get("onb_back", language),
                         onClick = { scope.launch { pagerState.animateScrollToPage(currentPage - 1) } },
+                        palette = glass,
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isDark) Color.White.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.2f)
-                        )
-                    ) {
-                        Text(
-                            text = Strings.get("onb_back", language),
-                            color = contentColor,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                            .heightIn(min = 52.dp)
+                    )
                     Spacer(modifier = Modifier.width(12.dp))
                 }
-                Button(
+                GlassActionButton(
+                    text = if (isLast) Strings.get("onb_finish", language) else Strings.get("onb_next", language),
                     onClick = {
                         if (isLast) {
                             onFinish()
@@ -251,22 +237,13 @@ fun OnboardingScreen(
                             scope.launch { pagerState.animateScrollToPage(currentPage + 1) }
                         }
                     },
+                    palette = glass,
+                    primary = true,
                     modifier = Modifier
                         .weight(1f)
-                        .height(52.dp)
-                        .testTag("onboarding_next"),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PrimaryGreen,
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text(
-                        text = if (isLast) Strings.get("onb_finish", language) else Strings.get("onb_next", language),
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp
-                    )
-                }
+                        .heightIn(min = 52.dp)
+                        .testTag("onboarding_next")
+                )
             }
         }
     }
@@ -276,63 +253,72 @@ fun OnboardingScreen(
 private fun OnboardingPageContent(
     page: OnboardingPage,
     language: String,
+    isDark: Boolean,
     contentColor: Color,
-    secondaryColor: Color,
-    cardColor: Color,
-    cardBorder: Color
+    secondaryColor: Color
 ) {
+    val glass = glassPalette(isDark)
+    val accent = glass.accent
+    val welcome = page.bulletKeys.isEmpty()
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = if (welcome) Arrangement.Center else Arrangement.Top
     ) {
-        Spacer(modifier = Modifier.height(8.dp))
-        Box(
-            modifier = Modifier
-                .size(96.dp)
-                .clip(CircleShape)
-                .background(Accent.copy(alpha = 0.12f))
-                .border(1.dp, Accent.copy(alpha = 0.35f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = page.icon,
-                contentDescription = null,
-                tint = Accent,
-                modifier = Modifier.size(46.dp)
-            )
+        Spacer(modifier = Modifier.height(12.dp))
+        if (welcome) {
+            Box(
+                Modifier.widthIn(max = 276.dp).fillMaxWidth(.87f).aspectRatio(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(Modifier.fillMaxSize()) {
+                    val radius = size.minDimension / 2
+                    repeat(4) { i ->
+                        drawCircle(accent.copy(.35f - .08f * i), radius * (.86f + i * .045f),
+                            style = Stroke(1.dp.toPx()))
+                    }
+                }
+                RotatingVinyl(isPlaying = false, modifier = Modifier.fillMaxSize(.8f))
+            }
+        } else {
+            Box(Modifier.size(82.dp).glassSurface(CircleShape, glass),
+                contentAlignment = Alignment.Center) {
+                Icon(page.icon, null, tint = accent, modifier = Modifier.size(39.dp))
+            }
         }
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(if (welcome) 26.dp else 18.dp))
         Text(
             text = Strings.get(page.titleKey, language),
             color = contentColor,
             fontWeight = FontWeight.Bold,
-            fontSize = 24.sp,
-            lineHeight = 30.sp,
+            style = if (welcome) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.headlineMedium,
             textAlign = TextAlign.Center
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
             text = Strings.get(page.descKey, language),
             color = secondaryColor,
-            fontSize = 15.sp,
-            lineHeight = 21.sp,
+            style = MaterialTheme.typography.bodyLarge,
             textAlign = TextAlign.Center
         )
         if (page.bulletKeys.isNotEmpty()) {
             Spacer(modifier = Modifier.height(20.dp))
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = cardColor),
-                border = BorderStroke(1.dp, cardBorder)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .solidSurface(
+                        shape = RoundedCornerShape(24.dp),
+                        fill = glass.contentCard,
+                        border = glass.contentCardBorder
+                    )
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp)
+                        .padding(18.dp)
                 ) {
                     page.bulletKeys.forEach { key ->
                         Row(
@@ -346,7 +332,7 @@ private fun OnboardingPageContent(
                                     .padding(top = 6.dp)
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(Accent)
+                                    .background(accent)
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(

@@ -19,28 +19,17 @@ data class Track(
     val fileSize: Long = 0L,
     val lastModified: Long = 0L
 ) {
-    // Elegant formatted duration string (e.g., "03:45" or "1:02:15")
-    fun getFormattedDuration(): String {
-        val totalSeconds = duration / 1000
-        val hr = totalSeconds / 3600
-        val min = (totalSeconds % 3600) / 60
-        val sec = totalSeconds % 60
-        return if (hr > 0) {
-            String.format("%d:%02d:%02d", hr, min, sec)
-        } else {
-            String.format("%02d:%02d", min, sec)
-        }
-    }
+    fun getFormattedDuration(): String = formatDuration(duration)
 
     // Formatted file size like "3,17 МБ"
     fun getFormattedFileSize(): String {
-        if (fileSize <= 0) return "0.00 МБ"
+        if (fileSize <= 0) return "0.00 MB"
         val kb = fileSize / 1024.0
         val mb = kb / 1024.0
         return if (mb >= 1.0) {
-            String.format(Locale.getDefault(), "%.2f МБ", mb)
+            String.format(Locale.getDefault(), "%.2f MB", mb)
         } else {
-            String.format(Locale.getDefault(), "%.1f КБ", kb)
+            String.format(Locale.getDefault(), "%.1f KB", kb)
         }
     }
 
@@ -56,5 +45,17 @@ data class Track(
         private val dateFormatter = object : ThreadLocal<SimpleDateFormat>() {
             override fun initialValue(): SimpleDateFormat = SimpleDateFormat("dd.MM.yyyy", Locale.getDefault())
         }
+    }
+}
+
+fun formatDuration(durationMs: Long): String {
+    val totalSeconds = durationMs.coerceAtLeast(0) / 1000
+    val hr = totalSeconds / 3600
+    val min = (totalSeconds % 3600) / 60
+    val sec = totalSeconds % 60
+    return if (hr > 0) {
+        String.format(Locale.getDefault(), "%d:%02d:%02d", hr, min, sec)
+    } else {
+        String.format(Locale.getDefault(), "%02d:%02d", min, sec)
     }
 }

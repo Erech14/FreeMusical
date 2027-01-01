@@ -1,15 +1,18 @@
 package com.example.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -27,9 +30,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-
-private val CoachAccent = Color(0xFF00F5D4)
-private val CoachGreen = Color(0xFF118270)
+import com.example.ui.theme.glassPalette
+import com.example.ui.theme.glassSurface
+import com.example.ui.theme.solidSurface
 
 /**
  * A single step of the interactive on-screen manual.
@@ -55,14 +58,14 @@ private fun coachSteps(): List<CoachStep> = listOf(
     CoachStep(
         null, 0, "tour_s6_title", "tour_s6_body",
         example = listOf(
-            "001_Imagine.mp3",
+            "010_Queen_Bohemian Rhapsody.mp3",
             "002_Yesterday.mp3",
-            "010_Queen_Bohemian Rhapsody.mp3"
+            "001_Imagine.mp3"
         )
     ),
     CoachStep("nav_bar", null, "tour_s8_title", "tour_s8_body"),
     CoachStep("playlists_add", 1, "tour_s9_title", "tour_s9_body"),
-    CoachStep("settings_howto", 2, "tour_s10_title", "tour_s10_body"),
+    CoachStep("settings_appearance", 2, "tour_s10_title", "tour_s10_body"),
     CoachStep(null, null, "tour_s11_title", "tour_s11_body")
 )
 
@@ -84,8 +87,13 @@ fun CoachMarkTour(
     modifier: Modifier = Modifier
 ) {
     val steps = remember { coachSteps() }
-    var index by remember { mutableStateOf(0) }
+    var index by rememberSaveable { mutableStateOf(0) }
     val step = steps[index]
+
+    // Back should step through the manual, not silently mark it completed.
+    BackHandler {
+        if (index > 0) index-- else onFinish()
+    }
 
     // Bring the required tab forward before drawing the step's highlight.
     LaunchedEffect(index) {
@@ -93,10 +101,11 @@ fun CoachMarkTour(
     }
 
     val density = LocalDensity.current
-    val contentColor = if (isDark) Color.White else Color(0xFF111115)
-    val secondaryColor = if (isDark) Color(0xFFB8B8C0) else Color(0xFF4A4A52)
-    val panelColor = if (isDark) Color(0xFF1C1D22) else Color.White
-    val panelBorder = if (isDark) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.1f)
+    val glass = glassPalette(isDark)
+    val contentColor = glass.textPrimary
+    val secondaryColor = glass.textSecondary
+    val panelColor = glass.dialog
+    val panelBorder = glass.glassBorder
 
     BoxWithConstraints(
         modifier = modifier
@@ -107,6 +116,9 @@ fun CoachMarkTour(
         val screenHeightPx = with(density) { maxHeight.toPx() }
         val padPx = with(density) { 6.dp.toPx() }
 
+        val safe = WindowInsets.safeDrawing
+        val top = safe.getTop(density).toFloat()
+        val bottom = screenHeightPx - safe.getBottom(density)
         val hole = step.targetKey?.let { targets[it] }
         val highlight = hole?.let {
             Rect(
@@ -115,11 +127,18 @@ fun CoachMarkTour(
                 right = (it.right + padPx).coerceIn(0f, screenWidthPx),
                 bottom = (it.bottom + padPx).coerceIn(0f, screenHeightPx)
             )
+        }?.takeIf { it.width > 0f && it.height > 0f }
+        // Карточку вписываем в большую из двух свободных областей. Если цель
+        // занимает почти весь экран, оставляем место для прокрутки подсказки.
+        val above = (highlight?.top ?: bottom) - top
+        val below = bottom - (highlight?.bottom ?: top)
+        val showAbove = above > below
+        val available = with(density) {
+            maxOf(above, below).toDp().coerceAtLeast(120.dp).coerceAtMost((bottom - top).toDp().coerceAtLeast(0.dp))
         }
-
         val panelAlignment = when {
             highlight == null -> Alignment.Center
-            highlight.center.y > screenHeightPx * 0.55f -> Alignment.TopCenter
+            showAbove -> Alignment.TopCenter
             else -> Alignment.BottomCenter
         }
 
@@ -136,7 +155,7 @@ fun CoachMarkTour(
                     onClick = { /* block taps while the manual is open */ }
                 )
         ) {
-            drawRect(Color.Black.copy(alpha = 0.72f))
+            drawRect(if (isDark) Color.Black.copy(alpha = 0.72f) else Color(0xFF13233C).copy(.46f))
             if (highlight != null) {
                 val radius = CornerRadius(18.dp.toPx(), 18.dp.toPx())
                 drawRoundRect(
@@ -147,7 +166,7 @@ fun CoachMarkTour(
                     blendMode = BlendMode.Clear
                 )
                 drawRoundRect(
-                    color = CoachAccent,
+                    color = if (isDark) glass.cyan else glass.accent,
                     topLeft = Offset(highlight.left, highlight.top),
                     size = Size(highlight.width, highlight.height),
                     cornerRadius = radius,
@@ -171,7 +190,11 @@ fun CoachMarkTour(
             onSkip = onFinish,
             modifier = Modifier
                 .align(panelAlignment)
-                .padding(horizontal = 20.dp, vertical = 24.dp)
+                .safeDrawingPadding()
+                .widthIn(max = 520.dp)
+                .heightIn(max = available)
+                .padding(horizontal = 16.dp, vertical = if (available < 240.dp) 6.dp else 16.dp)
+                .testTag("coach_panel")
         )
     }
 }
@@ -193,16 +216,24 @@ private fun CoachPanel(
     modifier: Modifier = Modifier
 ) {
     val isLast = index == total - 1
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = panelColor),
-        border = BorderStroke(1.dp, panelBorder),
-        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+    val glass = glassPalette(isDark)
+    val stepAccent = glass.accent
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(max = 560.dp)
+            .background(panelColor.copy(.78f), RoundedCornerShape(30.dp))
+            .glassSurface(
+                shape = RoundedCornerShape(30.dp),
+                palette = glass,
+                emphasis = 1.25f,
+                accentTint = glass.iris
+            )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(key(index) { rememberScrollState() })
                 .padding(18.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -210,7 +241,7 @@ private fun CoachPanel(
                     text = Strings.get("onb_step", language)
                         .replace("%1", (index + 1).toString())
                         .replace("%2", total.toString()),
-                    color = CoachAccent,
+                    color = stepAccent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
@@ -252,8 +283,11 @@ private fun CoachPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(CoachGreen.copy(alpha = if (isDark) 0.18f else 0.08f), RoundedCornerShape(10.dp))
-                        .border(1.dp, CoachAccent.copy(alpha = 0.3f), RoundedCornerShape(10.dp))
+                        .solidSurface(
+                            shape = RoundedCornerShape(14.dp),
+                            fill = glass.matteFill,
+                            border = glass.matteBorder
+                        )
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     step.example.forEach { line ->
@@ -270,31 +304,26 @@ private fun CoachPanel(
             Spacer(modifier = Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (index > 0) {
-                    OutlinedButton(
+                    GlassActionButton(
+                        text = Strings.get("onb_back", language),
                         onClick = onBack,
+                        palette = glass,
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(Strings.get("onb_back", language), color = contentColor, fontWeight = FontWeight.Bold)
-                    }
+                            .heightIn(min = 48.dp)
+                    )
                     Spacer(modifier = Modifier.width(10.dp))
                 }
-                Button(
+                GlassActionButton(
+                    text = if (isLast) Strings.get("onb_finish", language) else Strings.get("onb_next", language),
                     onClick = onNext,
+                    palette = glass,
+                    primary = true,
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
-                        .testTag("coach_next"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = CoachGreen, contentColor = Color.White)
-                ) {
-                    Text(
-                        text = if (isLast) Strings.get("onb_finish", language) else Strings.get("onb_next", language),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+                        .heightIn(min = 48.dp)
+                        .testTag("coach_next")
+                )
             }
         }
     }

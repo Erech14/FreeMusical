@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="1800" android:viewportHeight="1800">
+    <!-- Нота вырезана из диска, цвета обоих слоёв выбирает лаунчер. -->
+    <group android:translateX="300" android:translateY="300">
+        <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+            android:pathData="M600,100a500,500 0,1 0,0 1000a500,500 0,1 0,0 -1000Z
+                M686,466V262Q686,246 702,246H847Q864,246 864,262V309Q864,324 847,324H828V330H864V335Q864,352 847,352H774Q758,352 758,368V600A159,159 0,1 1,686 466Z
+                M718,256a20,20 0,1 0,0 40a20,20 0,1 0,0 -40Z" />
+    </group>
+</vector>

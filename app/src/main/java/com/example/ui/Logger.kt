@@ -342,11 +342,20 @@ object Logger {
         }
     }
 
+    internal fun crashTime(session: String): Long? {
+        val ctx = appContext ?: return null
+        val prefix = "crash_${session}_"
+        return File(ctx.filesDir, LOG_DIR_NAME).list()?.asSequence()
+            ?.filter { it.startsWith(prefix) && it.endsWith(".log") }
+            ?.mapNotNull { it.removePrefix(prefix).removeSuffix(".log").toLongOrNull() }
+            ?.maxOrNull()
+    }
+
     private fun writeCrashReport(thread: Thread, throwable: Throwable) {
         val ctx = appContext ?: return
         try {
             val dir = File(ctx.filesDir, LOG_DIR_NAME).apply { mkdirs() }
-            val file = File(dir, "crash_${System.currentTimeMillis()}.log")
+            val file = File(dir, "crash_${sessionId}_${System.currentTimeMillis()}.log")
             file.writeText(buildString {
                 appendLine("=== CRASH ===")
                 appendLine("Поток: ${thread.name}")

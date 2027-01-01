@@ -1,0 +1,412 @@
+# -*- coding: utf-8 -*-
+
+from typing import Any, List
+import urllib.parse
+import threading
+import time
+import os
+
+from base_plugin import BasePlugin
+from client_utils import send_request, get_messages_controller
+from ui.settings import Header, Switch, Input, Text
+
+import requests
+
+# ============================================================================
+# Plugin metadata
+# ============================================================================
+__id__ = "freemusical_save_music"
+__name__ = "FreeMusical Music Profile"
+__description__ = (
+    "Показывает текущий трек FreeMusical в «Музыке профиля» Telegram."
+)
+__author__ = "Erech14"
+__version__ = "1.0.0"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+
+# ============================================================================
+# Defaults
+# ============================================================================
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 31414
+DEFAULT_INTERVAL = 5.0
+
+class FreeMusicalMusicProfile(BasePlugin):
+    def on_plugin_load(self):
+        # Initialize state
+        self._stop_event = threading.Event()
+        self._worker = None
+
+        self._last_uri = None  # last track URI saved
+        self._request_lock = threading.Lock()
+        self._request_in_progress = False
+
+        self.logger.info("================================")
+        self.logger.info("FreeMusical Music Profile loaded")
+        self.logger.info("Plugin version: %s", __version__)
+        self.logger.info("================================")
+        self._log_settings()
+
+        # Start background worker
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name="FreeMusicalMusicProfile",
+            daemon=True
+        )
+        self._worker.start()
+        self.logger.info("Background worker started")
+
+    def on_plugin_unload(self):
+        self.logger.info("Stopping FreeMusical Music Profile")
+        if hasattr(self, "_stop_event"):
+            self._stop_event.set()
+        if self._worker and self._worker.is_alive():
+            self._worker.join(timeout=2.0)
+        self.logger.info("Plugin unloaded")
+
+    # ============================================================================
+    # Settings
+    # ============================================================================
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="FreeMusical Music Profile"),
+            Switch(
+                key="enabled",
+                text="Включено",
+                default=True,
+                subtext="Автоматически обновлять трек в профиле.",
+            ),
+            Input(
+                key="host",
+                text="Хост FreeMusical",
+                default=DEFAULT_HOST,
+                subtext="Адрес устройства с FreeMusical API.",
+            ),
+            Input(
+                key="port",
+                text="Порт FreeMusical",
+                default=str(DEFAULT_PORT),
+                subtext="Стандартный порт FreeMusical: 31414.",
+            ),
+            Input(
+                key="interval",
+                text="Интервал проверки (сек)",
+                default=str(DEFAULT_INTERVAL),
+                subtext="Интервал между опросами FreeMusical.",
+            ),
+            Switch(
+                key="debug",
+                text="Debug",
+                default=False,
+                subtext="Подробное логирование в logcat.",
+            ),
+            Header(text="Диагностика"),
+            Text(
+                text="ADB logcat",
+                subtext="adb logcat -s plugin.freemusical_save_music",
+            ),
+        ]
+
+    # ============================================================================
+    # Worker
+    # ============================================================================
+    def _worker_loop(self):
+        self.logger.info("Worker loop entered")
+        first_run = True
+
+        while not self._stop_event.is_set():
+            try:
+                if first_run:
+                    first_run = False
+                    self._tick(force=True)
+                else:
+                    self._tick(force=False)
+            except Exception as e:
+                self.logger.error("Ошибка worker loop: %s", e)
+            interval = self._get_interval()
+            self._stop_event.wait(interval)
+
+        self.logger.info("Worker loop finished")
+
+    def _tick(self, force=False):
+        if not self.get_setting("enabled", True):
+            if self.get_setting("debug", False):
+                self.logger.debug("Plugin disabled")
+            return
+
+        status = self._fetch_status()
+        if status is None:
+            if self.get_setting("debug", False):
+                self.logger.debug("FreeMusical status unavailable")
+            return
+
+        playing = status.get("isPlaying", False)
+        uri = status.get("uri")
+        title = status.get("title") or ""
+        artist = status.get("artist") or ""
+
+        if not playing:
+            # FreeMusical not playing: do nothing (keep last track in profile)
+            return
+
+        if not uri:
+            # No URI available: cannot upload
+            return
+
+        if not force and uri == self._last_uri:
+            # Same track as last time, skip update
+            if self.get_setting("debug", False):
+                self.logger.debug("Track unchanged; skipping upload")
+            return
+
+        # New track detected; attempt to upload and save in profile
+        self.logger.info("New track detected: %s - %s", title, artist)
+        self._upload_and_save_track(uri, title, artist)
+
+    # ============================================================================
+    # FreeMusical HTTP
+    # ============================================================================
+    def _fetch_status(self):
+        host = str(self.get_setting("host", DEFAULT_HOST)) or DEFAULT_HOST
+        try:
+            port = int(self.get_setting("port", str(DEFAULT_PORT)))
+        except Exception:
+            port = DEFAULT_PORT
+
+        url = f"http://{host.strip()}:{port}/status"
+        if self.get_setting("debug", False):
+            self.logger.debug("GET %s", url)
+
+        try:
+            response = requests.get(url, timeout=2.5)
+            if self.get_setting("debug", False):
+                self.logger.debug(
+                    "HTTP %s, %d bytes",
+                    response.status_code,
+                    len(response.content),
+                )
+            if response.status_code != 200:
+                self.logger.warning("FreeMusical HTTP %s", response.status_code)
+                return None
+            data = response.json()
+            if not isinstance(data, dict):
+                self.logger.warning("Unexpected /status response: %r", data)
+                return None
+            return data
+
+        except requests.exceptions.RequestException as e:
+            if self.get_setting("debug", False):
+                self.logger.debug("FreeMusical request error: %s", e)
+            return None
+
+    # ============================================================================
+    # Upload & Save Music
+    # ============================================================================
+    def _upload_and_save_track(self, uri, title, artist):
+        # Avoid concurrent requests
+        with self._request_lock:
+            if self._request_in_progress:
+                if self.get_setting("debug", False):
+                    self.logger.debug("Another upload in progress, skipping")
+                return
+            self._request_in_progress = True
+
+        def finish_request():
+            with self._request_lock:
+                self._request_in_progress = False
+
+        # =========================
+        # Read file from URI
+        # =========================
+        try:
+            file_path = self._resolve_content_uri(uri)
+            if not file_path or not os.path.isfile(file_path):
+                self.logger.error("Cannot resolve file path from URI: %s", uri)
+                finish_request()
+                return
+            with open(file_path, "rb") as f:
+                data = f.read()
+        except Exception as e:
+            self.logger.error("Error reading file: %s", e)
+            finish_request()
+            return
+
+        # =========================
+        # Prepare InputFile for upload
+        # =========================
+        try:
+            from org.telegram.tgnet.tl import TL_inputFileBig
+            from java.util import Random
+            file_id = Random().nextLong()
+            total_parts = (len(data) + 65535) // 65536  # 64KB parts
+            input_file = TL_inputFileBig()
+            input_file.id = file_id
+            input_file.parts = total_parts
+            # Use file name without spaces to be safe
+            input_file.name = os.path.basename(file_path).replace(" ", "_")
+        except Exception as e:
+            self.logger.error("Failed to create input file: %s", e)
+            finish_request()
+            return
+
+        # =========================
+        # Upload file parts
+        # =========================
+        try:
+            from org.telegram.tgnet.tl import TL_upload_saveBigFilePart
+            part_size = 65536
+            for i in range(total_parts):
+                start = i * part_size
+                part = data[start:start + part_size]
+                # Create request for each part
+                upload_req = TL_upload_saveBigFilePart()
+                upload_req.file_id = file_id
+                upload_req.file_part = i
+                upload_req.file_total_parts = total_parts
+                upload_req.bytes = part
+                send_request(upload_req, lambda resp, err: None)
+        except Exception as e:
+            self.logger.error("Error uploading file parts: %s", e)
+            finish_request()
+            return
+
+        # =========================
+        # Create InputMediaUploadedDocument
+        # =========================
+        try:
+            from org.telegram.tgnet.tl import TL_inputMediaUploadedDocument
+            media = TL_inputMediaUploadedDocument()
+            media.file = input_file
+            media.mime_type = "audio/m4a"
+            # Document attributes: audio metadata
+            from org.telegram.tgnet.tl import TL_documentAttributeAudio, TL_documentAttributeFilename
+            attr_audio = TL_documentAttributeAudio()
+            # duration not provided by FreeMusical status; skip or estimate?
+            # FreeMusical status may not give duration, so set 0 or skip
+            attr_audio.duration = 0
+            attr_audio.title = title
+            attr_audio.performer = artist
+            attr_filename = TL_documentAttributeFilename()
+            attr_filename.file_name = os.path.basename(file_path)
+            media.attributes = [attr_audio, attr_filename]
+        except Exception as e:
+            self.logger.error("Failed to prepare upload media: %s", e)
+            finish_request()
+            return
+
+        # =========================
+        # Send uploadMedia request
+        # =========================
+        try:
+            from org.telegram.tgnet.tl import TL_messages_uploadMedia, TL_inputPeerSelf
+            upload_req = TL_messages_uploadMedia()
+            upload_req.peer = TL_inputPeerSelf()
+            upload_req.media = media
+
+            def on_upload_result(response, error):
+                if error or not hasattr(response, "document"):
+                    self.logger.error("Media upload failed: %s", error or "no document")
+                    finish_request()
+                    return
+
+                doc = response.document
+                # Prepare InputDocument for saveMusic
+                from org.telegram.tgnet.tl import TL_inputDocument
+                input_doc = TL_inputDocument()
+                input_doc.id = doc.id
+                input_doc.access_hash = doc.access_hash
+                input_doc.file_reference = doc.file_reference
+
+                # =========================
+                # Call account.saveMusic
+                # =========================
+                try:
+                    from org.telegram.tgnet.tl import TL_account
+                    saveClass = getattr(TL_account, "saveMusic", None)
+                    if saveClass is not None:
+                        save_req = saveClass()
+                    else:
+                        from org.telegram.tgnet.tl.TL_account import saveMusic
+                        save_req = saveMusic()
+                    save_req.id = input_doc
+
+                    def on_save_result(save_resp, save_err):
+                        finish_request()
+                        if save_err is not None:
+                            self.logger.error("saveMusic failed: %s", save_err)
+                            return
+                        # Success: store URI
+                        self._last_uri = uri
+                        self.logger.info("Track saved to profile: %s - %s", title, artist)
+
+                    send_request(save_req, on_save_result)
+                except Exception as e:
+                    self.logger.error("Failed to send saveMusic: %s", e)
+                    finish_request()
+
+            send_request(upload_req, on_upload_result)
+        except Exception as e:
+            self.logger.error("send_request(uploadMedia) failed: %s", e)
+            finish_request()
+
+    def _resolve_content_uri(self, uri_str):
+        """
+        Convert a content:// URI (especially for Downloads.Documents) to a file path.
+        """
+        if not uri_str.startswith("content://"):
+            return uri_str  # not a content URI
+        try:
+            parsed = urllib.parse.urlparse(uri_str)
+            path = parsed.path  # e.g. /tree/raw%3A.../document/raw%3A...
+            if "/document/" in path:
+                # Split tree and doc
+                tree_part, doc_part = path.split("/document/")
+                # Remove leading "/tree/"
+                if tree_part.startswith("/tree/"):
+                    tree_enc = tree_part[len("/tree/"):]
+                else:
+                    tree_enc = tree_part
+                doc_enc = doc_part
+                tree_raw = urllib.parse.unquote(tree_enc)
+                doc_raw = urllib.parse.unquote(doc_enc)
+                # Often tree_raw starts with "raw:"; doc_raw with "raw:"
+                if tree_raw.startswith("raw:"):
+                    tree_raw = tree_raw[4:]
+                if doc_raw.startswith("raw:"):
+                    doc_raw = doc_raw[4:]
+                # doc_raw should be full path
+                return doc_raw
+        except Exception as e:
+            self.logger.error("Failed to parse URI %s: %s", uri_str, e)
+        return None
+
+    # ============================================================================
+    # Helpers
+    # ============================================================================
+    def _begin_request(self):
+        with self._request_lock:
+            if self._request_in_progress:
+                return False
+            self._request_in_progress = True
+            return True
+
+    def _get_interval(self) -> float:
+        try:
+            value = float(self.get_setting("interval", str(DEFAULT_INTERVAL)))
+        except Exception:
+            value = DEFAULT_INTERVAL
+        # Minimum 1 second
+        return max(1.0, min(value, 300.0))
+
+    def _log_settings(self):
+        try:
+            self.logger.info(
+                "Settings: enabled=%s host=%s port=%s interval=%s",
+                self.get_setting("enabled", True),
+                self.get_setting("host", DEFAULT_HOST),
+                self.get_setting("port", str(DEFAULT_PORT)),
+                self.get_setting("interval", str(DEFAULT_INTERVAL)),
+            )
+        except Exception as e:
+            self.logger.error("Could not read settings: %s", e)

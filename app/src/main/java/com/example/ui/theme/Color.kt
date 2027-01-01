@@ -1,22 +1,15 @@
-
 package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val Purple80 = Color(0xFFD0BCFF)
-val PurpleGrey80 = Color(0xFFCCC2DC)
-val Pink80 = Color(0xFFEFB8C8)
-
-val Purple40 = Color(0xFF6650a4)
-val PurpleGrey40 = Color(0xFF625b71)
-val Pink40 = Color(0xFF7D5260)
-
-// Elegant dark deck theme colors
-val CharcoalBlack = Color(0xFF0F0F13)
-val CharcoalGray = Color(0xFF1D1D23)
-val DarkGreyDeck = Color(0xFF26262F)
-val MutedText = Color(0xFF8E8E9E)
-val PrimaryAmber = Color(0xFFFFA000)
-val SoftWhite = Color(0xFFF2F2F7)
-val AccentOrange = Color(0xFFFF5722)
-
+// Tidal Prism accents (см. Glass.kt). Константы сохранены для совместимости
+// с существующими экранами, которые импортируют их по имени.
+val PrimaryAmber = Color(0xFFFFB86B)
+val SoftWhite = Color(0xFFF3F6FF)
+val CharcoalBlack = Color(0xFF070B18)
+val CharcoalGray = Color(0xFF0B1328)
+val DarkGreyDeck = Color(0xFF1A2440)
+val MutedText = Color(0xFFA8B3CF)
+val AccentOrange = Color(0xFFFF8E72)
+val GlassCyan = Color(0xFF5CE1E6)
+val GlassIris = Color(0xFF8B7CFF)

@@ -2,9 +2,10 @@ name: Android CI Build
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [main, master]
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [main, master]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,31 +13,91 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 30
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build unsigned release
+        if: github.repository == 'Erech14/FreeMusical-private' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Transfer unsigned APK to signing job
+        if: github.repository == 'Erech14/FreeMusical-private' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          gradle-version: '9.3.1'
-          validate-wrappers: false
+          name: unsigned-apk
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
-      - name: Assemble Debug APK
-        run: gradle assembleDebug --no-daemon
-
-      - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+  sign:
+    needs: build
+    if: github.repository == 'Erech14/FreeMusical-private' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: android-signing
+    permissions: {}
+    steps:
+      # На этом runner нет исходников проекта. Ключ доступен только на этапе подписи.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: unsigned-apk
+
+      - name: Check package and locate signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort -V | tail -1)
+          test -x "$tools/apksigner"
+          echo "$tools" >> "$GITHUB_PATH"
+          "$tools/aapt" dump badging app-release-unsigned.apk | grep "^package: name='erech14.freemusical' "
+
+      - name: Sign release APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/release.XXXXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset KEYSTORE_BASE64
+          apksigner sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out app-release.apk app-release-unsigned.apk
+
+      - name: Verify signature and match FreeMusical certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=4e1626d1aedaa6c741daaaa199b7f68759fb9e946bda94dc2c804b3593b5ca4c
+          # В Build Tools 37 префикс обозначает схему подписи (V2, V3), в 36 — номер подписанта.
+          actual=$(apksigner verify --print-certs app-release.apk |
+            awk '/^Signer #[0-9]+ certificate SHA-256 digest: |^V[0-9.]+ Signer: certificate SHA-256 digest: / {print $NF}' |
+            sort -u)
+          test "$actual" = "$expected"
+          echo "Verified FreeMusical SHA-256: $actual"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-apk
+          path: app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

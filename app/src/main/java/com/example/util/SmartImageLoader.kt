@@ -6,517 +6,339 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.LruCache
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import com.example.R
 import com.example.data.Track
 import com.example.ui.Logger
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.security.MessageDigest
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Двухуровневый загрузчик и кэшер обложек треков (RAM L1 + Дисковый L2 кэш).
- * Обеспечивает мгновенный доступ к обложкам в ОЗУ сразу при запуске приложения
- * и мгновенную отрисовку без задержек в Compose.
+ * L1 — готовые Bitmap, L2 — сжатые миниатюры, L3 — файлы между запусками.
+ * При старте в память попадает только начало списка, затем — окно прокрутки.
  */
-class SmartImageLoader private constructor(private val context: Context) {
-
+class SmartImageLoader internal constructor(
+    private val disk: ArtworkDiskCache,
+    private val readPicture: (String) -> ByteArray?
+) {
     companion object {
         const val THUMBNAIL_SIZE = 200
+        internal const val FIRST_PAGE = 10
+        private const val FAILED_RETRY_DELAY_MS = 30_000L
 
-        @Volatile
-        private var instance: SmartImageLoader? = null
+        @Volatile private var instance: SmartImageLoader? = null
 
-        fun getInstance(context: Context): SmartImageLoader {
-            return instance ?: synchronized(this) {
-                instance ?: SmartImageLoader(context.applicationContext).also { instance = it }
+        fun getInstance(context: Context): SmartImageLoader =
+            instance ?: synchronized(this) {
+                val app = context.applicationContext
+                instance ?: SmartImageLoader(ArtworkDiskCache(File(app.cacheDir, "artwork_cache"))) {
+                    readEmbeddedPicture(app, it)
+                }.also { instance = it }
             }
-        }
-    }
 
-    // Кэш первого уровня (RAM) с ограничением по объему памяти
-    private val maxMemory = (Runtime.getRuntime().maxMemory() / 1024).toInt()
-    private val cacheSize = maxMemory / 6 // До 1/6 оперативной памяти для быстрого кэша
-
-    private val ramCache = object : LruCache<String, Bitmap>(cacheSize) {
-        override fun sizeOf(key: String, bitmap: Bitmap): Int {
-            return bitmap.byteCount / 1024
-        }
-
-        override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
-            // Держим второй кэш (Compose ImageBitmap) синхронным с LruCache,
-            // иначе он растёт безгранично и давит на память/GC при скролле.
-            composeImageCache.remove(key)
-        }
-    }
-
-    // Кэш скомпилированных ImageBitmap для мгновенной отрисовки в Jetpack Compose без повторной конверсии
-    private val composeImageCache = ConcurrentHashMap<String, ImageBitmap>()
-
-    // Инкрементируется при очистке кэша. Compose-хуки используют это значение как
-    // ключ remember, поэтому после clearCache() обложки перечитываются автоматически.
-    val cacheVersion = mutableIntStateOf(0)
-
-    // Фоновый пул для предзагрузки: низкий приоритет, чтобы не отбирать CPU
-    // у потока отрисовки во время прокрутки списка.
-    private val executorService: ExecutorService = Executors.newFixedThreadPool(2) { runnable ->
-        Thread({
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-            runnable.run()
-        }, "cover-preload").apply { isDaemon = true }
-    }
-
-    // Декодирование «на лету» ограничено двумя потоками. Иначе при быстрой
-    // прокрутке распускается лавина параллельных декодирований и FPS падает.
-    private val decodeDispatcher: CoroutineDispatcher =
-        Executors.newFixedThreadPool(2) { runnable ->
-            Thread(runnable, "cover-decode").apply { isDaemon = true }
+        // Ограничиваем число одновременных декодирований при флинге.
+        private val decodeDispatcher = Executors.newFixedThreadPool(2) { task ->
+            Thread({
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                task.run()
+            }, "cover-decode").apply { isDaemon = true }
         }.asCoroutineDispatcher()
 
-    // Защита от повторного запуска предзагрузки (частые эмиссии списка треков)
-    private val isPreloading = java.util.concurrent.atomic.AtomicBoolean(false)
-
-    // Директория для дискового кэша (L2)
-    private val cacheDir: File = File(context.cacheDir, "artwork_cache").apply {
-        if (!exists()) {
-            mkdirs()
-        }
-    }
-
-    /**
-     * Получение безопасного имени файла для дискового кэша
-     */
-    private fun getCacheKey(idOrUri: String): String {
-        return try {
-            val md = MessageDigest.getInstance("MD5")
-            val digest = md.digest(idOrUri.toByteArray())
-            digest.joinToString("") { "%02x".format(it) }
-        } catch (e: Exception) {
-            idOrUri.replace("[^a-zA-Z0-9]".toRegex(), "_")
-        }
-    }
-
-    /**
-     * Получить изображение из RAM-кэша синхронно (если есть)
-     */
-    fun getFromRam(key: String): Bitmap? {
-        return ramCache.get(key)
-    }
-
-    private fun cacheFile(uriString: String, extension: String): File =
-        File(cacheDir, "${getCacheKey(uriString)}.$extension")
-
-    /** Быстрое чтение дискового кэша: новые JPEG-файлы и старые PNG после обновления. */
-    private fun readDiskCache(uriString: String): Bitmap? {
-        for (ext in listOf("jpg", "png")) {
-            val file = cacheFile(uriString, ext)
-            if (file.exists() && file.length() > 0) {
-                try {
-                    // RGB_565 + downsampling: меньше памяти и быстрее декодирование.
-                    decodeSampledBitmapFromFile(file.absolutePath, THUMBNAIL_SIZE, THUMBNAIL_SIZE)?.let { return it }
-                } catch (e: Exception) {
-                    Logger.warn("Не удалось прочитать кэш обложки ${file.name}: ${e.message}", tag = "Covers")
-                }
-            }
-        }
-        return null
-    }
-
-    /** Запись в дисковый кэш в JPEG: кодируется в разы быстрее PNG. */
-    private fun writeDiskCache(uriString: String, bitmap: Bitmap) {
-        try {
-            FileOutputStream(cacheFile(uriString, "jpg")).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                out.flush()
-            }
-        } catch (e: Exception) {
-            Logger.warn("Не удалось записать кэш обложки: ${e.message}", tag = "Covers")
-        }
-    }
-
-    /**
-     * Получить готовый ImageBitmap для Jetpack Compose синхронно
-     */
-    fun getComposeImageFromRam(key: String): ImageBitmap? {
-        val cached = composeImageCache[key]
-        if (cached != null) return cached
-
-        val bitmap = ramCache.get(key) ?: return null
-        val imageBitmap = bitmap.asImageBitmap()
-        composeImageCache[key] = imageBitmap
-        return imageBitmap
-    }
-
-    /**
-     * Асинхронная загрузка обложки трека с двухуровневым кэшированием (RAM -> Disk -> Extraction)
-     */
-    suspend fun loadCover(trackUriString: String?): Bitmap? = withContext(decodeDispatcher) {
-        if (trackUriString.isNullOrBlank()) return@withContext null
-
-        // 1. Проверка оперативного кэша (RAM)
-        val cachedRam = ramCache.get(trackUriString)
-        if (cachedRam != null) {
-            if (!composeImageCache.containsKey(trackUriString)) {
-                composeImageCache[trackUriString] = cachedRam.asImageBitmap()
-            }
-            return@withContext cachedRam
-        }
-
-        // 2. Проверка дискового кэша
-        readDiskCache(trackUriString)?.let { diskBitmap ->
-            ramCache.put(trackUriString, diskBitmap)
-            composeImageCache[trackUriString] = diskBitmap.asImageBitmap()
-            return@withContext diskBitmap
-        }
-
-        // 3. Извлечение оригинальной обложки из аудиофайла
-        val rawBitmap = extractEmbeddedPicture(trackUriString) ?: return@withContext null
-
-        // 4. Масштабирование до 200x200
-        val scaledBitmap = try {
-            if (rawBitmap.width != THUMBNAIL_SIZE || rawBitmap.height != THUMBNAIL_SIZE) {
-                Bitmap.createScaledBitmap(rawBitmap, THUMBNAIL_SIZE, THUMBNAIL_SIZE, true)
-            } else {
-                rawBitmap
-            }
-        } catch (e: Exception) {
-            rawBitmap
-        }
-
-        // 5. Сохранение на диск в формате JPEG
-        writeDiskCache(trackUriString, scaledBitmap)
-
-        // 6. Помещение в оперативный кэш
-        ramCache.put(trackUriString, scaledBitmap)
-        composeImageCache[trackUriString] = scaledBitmap.asImageBitmap()
-
-        return@withContext scaledBitmap
-    }
-
-    /**
-     * Фоновая предварительная загрузка обложек в RAM-кэш (L1) при запуске приложения.
-     * Быстро подгружает готовые миниатюры из дискового кэша (L2) или извлекает их,
-     * чтобы скролл и интерфейс были абсолютно плавными без задержек.
-     */
-    suspend fun preloadCovers(tracks: List<Track>) = withContext(Dispatchers.IO) {
-        if (tracks.isEmpty()) return@withContext
-        for (track in tracks) {
-            val uriString = track.uriString
-            if (ramCache.get(uriString) == null) {
-                try {
-                    loadCover(uriString)
-                } catch (e: Exception) {
-                    // Игнорируем единичные ошибки декодирования
-                }
-            }
-        }
-    }
-
-    /**
-     * Асинхронная предварительная загрузка через пул потоков
-     */
-    fun preloadCoversAsync(tracks: List<Track>) {
-        if (tracks.isEmpty()) return
-        // Only one preload pass at a time: repeated list emissions would otherwise
-        // pile up concurrent decoding tasks and compete with the UI for CPU.
-        if (!isPreloading.compareAndSet(false, true)) return
-        val start = Logger.now()
-        Logger.debug("Предзагрузка обложек: ${tracks.size} треков", tag = "Covers")
-        executorService.submit {
+        /** null только после успешного чтения файла без встроенной картинки. */
+        private fun readEmbeddedPicture(context: Context, uriString: String): ByteArray? {
+            val retriever = MediaMetadataRetriever()
             try {
-                for (track in tracks) {
-                    val uriString = track.uriString
-                    if (ramCache.get(uriString) == null) {
-                        try {
-                            // Готовые обложки из дискового кэша подхватываем мгновенно
-                            val diskBitmap = readDiskCache(uriString)
-                            if (diskBitmap != null) {
-                                ramCache.put(uriString, diskBitmap)
-                                continue
-                            }
+                val uri = Uri.parse(uriString)
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: throw IOException("Не удалось открыть аудиофайл")
+                return pfd.use {
+                    retriever.setDataSource(it.fileDescriptor)
+                    retriever.embeddedPicture
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+    }
 
-                            val raw = extractEmbeddedPicture(uriString)
-                            if (raw != null) {
-                                val scaled = try {
-                                    if (raw.width != THUMBNAIL_SIZE || raw.height != THUMBNAIL_SIZE) {
-                                        Bitmap.createScaledBitmap(raw, THUMBNAIL_SIZE, THUMBNAIL_SIZE, true)
-                                    } else {
-                                        raw
-                                    }
-                                } catch (e: Exception) {
-                                    raw
-                                }
-                                writeDiskCache(uriString, scaled)
-                                ramCache.put(uriString, scaled)
-                            }
-                        } catch (e: Exception) {
-                            // ignore and continue
+    private val memoryKb = (Runtime.getRuntime().maxMemory() / 1024).toInt()
+    private val decoded = object : LruCache<ArtworkKey, Bitmap>((memoryKb / 8).coerceAtMost(24 * 1024)) {
+        override fun sizeOf(key: ArtworkKey, value: Bitmap) = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+    private val compressed = object : LruCache<ArtworkKey, ByteArray>((memoryKb / 8).coerceAtMost(48 * 1024)) {
+        override fun sizeOf(key: ArtworkKey, value: ByteArray) = (value.size / 1024).coerceAtLeast(1)
+    }
+    private val noArtwork = ConcurrentHashMap.newKeySet<ArtworkKey>()
+    private val failedUntil = ConcurrentHashMap<ArtworkKey, Long>()
+    // Один крупный оригинал для раскрытого плеера, отдельно от миниатюр списка.
+    @Volatile private var detailed: Pair<ArtworkKey, Bitmap>? = null
+    val cacheVersion = mutableIntStateOf(0)
+
+    // Строка, прогрев и prefetch могут встретиться на одном треке. Ожидающий
+    // повторно проверит кэш даже при отмене первого запроса из-за скролла.
+    private val locks = Array(64) { Mutex() }
+    private fun lockFor(key: ArtworkKey) = locks[key.hashCode() and (locks.size - 1)]
+    private val prefetchGeneration = AtomicInteger()
+    private val storageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _isScrolling = MutableStateFlow(false)
+    val isScrolling: StateFlow<Boolean> = _isScrolling.asStateFlow()
+
+    fun setScrolling(scrolling: Boolean) { _isScrolling.value = scrolling }
+
+    suspend fun awaitScrollIdle() {
+        if (_isScrolling.value) _isScrolling.first { !it }
+    }
+
+    fun getFromRam(track: Track): Bitmap? = decoded.get(track.artworkKey)
+
+    /** Быстрый путь не открывает аудиофайлы, в том числе при прокрутке. */
+    private suspend fun loadFast(key: ArtworkKey, version: Int): Bitmap? {
+        decoded.get(key)?.let { return it }
+        if (key in noArtwork) return null
+        return withContext(decodeDispatcher) {
+            lockFor(key).withLock {
+                decoded.get(key)?.let { return@withLock it }
+                if (key in noArtwork || version != cacheVersion.intValue) return@withLock null
+                val bytes = compressed.get(key) ?: disk.read(key) ?: return@withLock null
+                val bitmap = if (bytes.isEmpty()) null else decode(bytes, THUMBNAIL_SIZE)
+                synchronized(disk) {
+                    if (version != cacheVersion.intValue) return@withLock null
+                    when {
+                        bytes.isEmpty() -> noArtwork.add(key)
+                        bitmap == null -> {
+                            compressed.remove(key)
+                            disk.invalidate(key)
+                        }
+                        else -> {
+                            compressed.put(key, bytes)
+                            decoded.put(key, bitmap)
                         }
                     }
                 }
-            } finally {
-                isPreloading.set(false)
-                Logger.debug("Предзагрузка обложек завершена: ${Logger.now() - start} ms", tag = "Covers")
+                bitmap
+            }
+        }
+    }
+
+    suspend fun loadCover(track: Track): Bitmap? {
+        val key = track.artworkKey
+        val version = cacheVersion.intValue
+        loadFast(key, version)?.let { return it }
+        return extractIfMissing(key, version)
+    }
+
+    private suspend fun extractIfMissing(key: ArtworkKey, version: Int): Bitmap? {
+        if (key in noArtwork || retryLater(key)) return null
+        return withContext(decodeDispatcher) {
+            awaitScrollIdle()
+            lockFor(key).withLock {
+                decoded.get(key)?.let { return@withLock it }
+                if (key in noArtwork || retryLater(key) || version != cacheVersion.intValue) return@withLock null
+                awaitScrollIdle()
+                try {
+                    val picture = readPicture(key.uri)
+                    val bitmap = picture?.let {
+                        val original = decode(it, THUMBNAIL_SIZE) ?: throw IOException("Повреждённая обложка")
+                        scaleToThumbnail(original)
+                    }
+                    val bytes = bitmap?.let(::encodeJpeg)
+                    store(key, version, bitmap, bytes)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    synchronized(disk) {
+                        if (version == cacheVersion.intValue) {
+                            failedUntil[key] = android.os.SystemClock.elapsedRealtime() + FAILED_RETRY_DELAY_MS
+                        }
+                    }
+                    Logger.warn("Не удалось извлечь обложку: ${e.message}", tag = "Covers")
+                    null
+                }
+            }
+        }
+    }
+
+    // Очистка из настроек не должна возвращать в кэш результат старого запроса.
+    private fun store(key: ArtworkKey, version: Int, bitmap: Bitmap?, bytes: ByteArray?): Bitmap? = synchronized(disk) {
+        if (version != cacheVersion.intValue) return@synchronized null
+        failedUntil.remove(key)
+        if (bitmap == null) {
+            noArtwork.add(key)
+            disk.write(key, null)
+        } else {
+            decoded.put(key, bitmap)
+            if (bytes != null) {
+                compressed.put(key, bytes)
+                disk.write(key, bytes)
+            }
+        }
+        bitmap
+    }
+
+    private fun retryLater(key: ArtworkKey): Boolean =
+        (failedUntil[key] ?: 0L) > android.os.SystemClock.elapsedRealtime()
+
+    internal suspend fun loadDetailed(track: Track): Bitmap? {
+        val key = track.artworkKey
+        val version = cacheVersion.intValue
+        detailed?.takeIf { it.first == key }?.let { return it.second }
+        awaitScrollIdle()
+        return withContext(decodeDispatcher) {
+            try {
+                val bitmap = readPicture(key.uri)?.let { decode(it, 1024) }
+                synchronized(disk) {
+                    if (!isActive || cacheVersion.intValue != version) return@synchronized null
+                    if (bitmap != null) detailed = key to bitmap
+                    bitmap
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.warn("Не удалось открыть крупную обложку: ${e.message}", tag = "Covers")
+                null
+            }
+        }
+    }
+
+    /** Только RAM/диск. Устаревший пакет не задерживает новое окно при флинге. */
+    fun prefetchCovers(tracks: List<Track>) {
+        val generation = prefetchGeneration.incrementAndGet()
+        val version = cacheVersion.intValue
+        storageScope.launch {
+            for (track in tracks) {
+                if (generation != prefetchGeneration.get()) return@launch
+                loadFast(track.artworkKey, version)
             }
         }
     }
 
     /**
-     * Извлечение метаданных обложки через MediaMetadataRetriever с эффективным downsampling (inSampleSize)
+     * Сначала готовим первое окно списка. Для остальных треков проверяем только
+     * имена файлов и заполняем пропуски в фоне, не декодируя всю медиатеку.
      */
-    private fun extractEmbeddedPicture(uriString: String): Bitmap? {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            val uri = Uri.parse(uriString)
-            val artBytes = if (uri.scheme == "content" || uri.scheme == "file") {
-                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                    retriever.setDataSource(pfd.fileDescriptor)
-                    retriever.embeddedPicture
-                }
-            } else {
-                retriever.setDataSource(uriString)
-                retriever.embeddedPicture
-            }
+    suspend fun preloadCovers(
+        tracks: List<Track>,
+        onFirstPage: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ) = withContext(Dispatchers.IO) {
+        val version = cacheVersion.intValue
+        val total = minOf(FIRST_PAGE, tracks.size)
+        val pending = ArrayList<ArtworkKey>(total)
+        repeat(total) { index ->
+            ensureActive()
+            if (version != cacheVersion.intValue) return@withContext
+            val key = tracks[index].artworkKey
+            if (loadFast(key, version) == null && key !in noArtwork && !retryLater(key)) pending.add(key)
+        }
+        // Готовые JPEG и отметки об отсутствии обложки не попадают в счётчик.
+        // На повторном запуске не мелькает ложный прогресс от 0 до 10.
+        onFirstPage(0, pending.size)
+        pending.forEachIndexed { index, key ->
+            ensureActive()
+            if (version != cacheVersion.intValue) return@withContext
+            extractIfMissing(key, version)
+            onFirstPage(index + 1, pending.size)
+        }
+        if (total == tracks.size) return@withContext
 
-            if (artBytes != null) {
-                decodeSampledBitmapFromByteArray(artBytes, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-            } else {
-                // Пробуем декодировать как обычный файл изображения с downsampling
-                val file = File(uriString)
-                if (file.exists()) {
-                    decodeSampledBitmapFromFile(file.absolutePath, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-                } else null
+        val names = disk.snapshot()
+        var skipped = 0
+        for (index in total until tracks.size) {
+            ensureActive()
+            if (version != cacheVersion.intValue) return@withContext
+            val track = tracks[index]
+            val key = track.artworkKey
+            if (key in noArtwork || disk.contains(names, key)) {
+                skipped++
+                continue
+            }
+            awaitScrollIdle()
+            if (version != cacheVersion.intValue) return@withContext
+            loadCover(track)
+        }
+        Logger.debug("Обложки: первое окно $total, уже в кэше за его пределами $skipped", tag = "Covers")
+    }
+
+    private fun scaleToThumbnail(bitmap: Bitmap): Bitmap {
+        if (bitmap.width <= THUMBNAIL_SIZE && bitmap.height <= THUMBNAIL_SIZE) return bitmap
+        // Сохраняем пропорции: раньше обложка растягивалась в квадрат 200x200.
+        val ratio = minOf(
+            THUMBNAIL_SIZE.toFloat() / bitmap.width.toFloat(),
+            THUMBNAIL_SIZE.toFloat() / bitmap.height.toFloat()
+        )
+        val targetWidth = (bitmap.width * ratio).toInt().coerceAtLeast(1)
+        val targetHeight = (bitmap.height * ratio).toInt().coerceAtLeast(1)
+        if (targetWidth == bitmap.width && targetHeight == bitmap.height) return bitmap
+        return try {
+            Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+        } catch (e: Exception) {
+            bitmap
+        }
+    }
+
+    private fun encodeJpeg(bitmap: Bitmap): ByteArray? {
+        return try {
+            ByteArrayOutputStream().use { out ->
+                if (bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)) out.toByteArray() else null
             }
         } catch (e: Exception) {
-            Logger.warn("Не удалось извлечь обложку из $uriString: ${e.message}", tag = "Covers")
+            Logger.warn("Не удалось закодировать обложку: ${e.message}", tag = "Covers")
             null
-        } finally {
-            try {
-                retriever.release()
-            } catch (e: Exception) {
-                // ignore
-            }
         }
     }
 
-    /**
-     * Эффективное декодирование массива байтов с расчетом inSampleSize для минимизации нагрузки на RAM и GC
-     */
-    private fun decodeSampledBitmapFromByteArray(data: ByteArray, reqWidth: Int, reqHeight: Int): Bitmap? {
+    private fun decode(data: ByteArray, target: Int): Bitmap? {
         val options = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
+            inSampleSize = 1
         }
         BitmapFactory.decodeByteArray(data, 0, data.size, options)
-
-        options.inSampleSize = calculateInSampleSize(options, reqWidth, reqHeight)
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null
+        // У панорамных обложек ограничиваем и длинную сторону.
+        val longest = maxOf(options.outWidth, options.outHeight)
+        while (longest / options.inSampleSize >= target * 2) options.inSampleSize *= 2
         options.inJustDecodeBounds = false
-        options.inPreferredConfig = Bitmap.Config.RGB_565 // 50% экономия RAM без потери видимого качества
-
-        return try {
-            BitmapFactory.decodeByteArray(data, 0, data.size, options)
-        } catch (e: OutOfMemoryError) {
-            System.gc()
-            null
-        }
+        options.inPreferredConfig = if (target == THUMBNAIL_SIZE) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        return BitmapFactory.decodeByteArray(data, 0, data.size, options)
     }
 
-    /**
-     * Эффективное декодирование файла с расчетом inSampleSize
-     */
-    private fun decodeSampledBitmapFromFile(path: String, reqWidth: Int, reqHeight: Int): Bitmap? {
-        val options = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        BitmapFactory.decodeFile(path, options)
-
-        options.inSampleSize = calculateInSampleSize(options, reqWidth, reqHeight)
-        options.inJustDecodeBounds = false
-        options.inPreferredConfig = Bitmap.Config.RGB_565
-
-        return try {
-            BitmapFactory.decodeFile(path, options)
-        } catch (e: OutOfMemoryError) {
-            System.gc()
-            null
-        }
-    }
-
-    /**
-     * Расчет оптимального коэффициента масштабирования (степени двойки) для декодера
-     */
-    private fun calculateInSampleSize(options: BitmapFactory.Options, reqWidth: Int, reqHeight: Int): Int {
-        val height = options.outHeight
-        val width = options.outWidth
-        var inSampleSize = 1
-
-        if (height > reqHeight || width > reqWidth) {
-            val halfHeight = height / 2
-            val halfWidth = width / 2
-
-            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
-                inSampleSize *= 2
-            }
-        }
-        return inSampleSize
-    }
-
-    /**
-     * Загрузка обложки через обратный вызов (callback) для фонового пула
-     */
-    fun loadCoverAsync(trackUriString: String?, onLoaded: (Bitmap?) -> Unit) {
-        if (trackUriString.isNullOrBlank()) {
-            onLoaded(null)
-            return
-        }
-
-        val cachedRam = ramCache.get(trackUriString)
-        if (cachedRam != null) {
-            onLoaded(cachedRam)
-            return
-        }
-
-        executorService.submit {
-            val diskBitmap = readDiskCache(trackUriString)
-            if (diskBitmap != null) {
-                ramCache.put(trackUriString, diskBitmap)
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    onLoaded(diskBitmap)
-                }
-                return@submit
-            }
-
-            val raw = extractEmbeddedPicture(trackUriString)
-            if (raw != null) {
-                val scaled = try {
-                    Bitmap.createScaledBitmap(raw, THUMBNAIL_SIZE, THUMBNAIL_SIZE, true)
-                } catch (e: Exception) {
-                    raw
-                }
-                writeDiskCache(trackUriString, scaled)
-                ramCache.put(trackUriString, scaled)
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    onLoaded(scaled)
-                }
-            } else {
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    onLoaded(null)
-                }
-            }
-        }
-    }
-
-    /**
-     * Очистка кэша
-     */
-    fun clearCache() {
-        ramCache.evictAll()
-        composeImageCache.clear()
+    fun clearCache() = synchronized(disk) {
+        prefetchGeneration.incrementAndGet()
+        disk.clear()
+        decoded.evictAll()
+        compressed.evictAll()
+        detailed = null
+        noArtwork.clear()
+        failedUntil.clear()
         cacheVersion.intValue++
         Logger.info("Кэш обложек очищен (RAM + диск)", tag = "Covers")
-        try {
-            cacheDir.listFiles()?.forEach { it.delete() }
-        } catch (e: Exception) {
-            Logger.warn("Не удалось удалить файлы кэша обложек: ${e.message}", tag = "Covers")
-        }
     }
 }
 
-/**
- * Jetpack Compose хук для автоматической реактивной подгрузки обложки через SmartImageLoader (Bitmap).
- */
 @Composable
-fun rememberSmartCover(uriString: String?): Bitmap? {
-    if (uriString == null) return null
+fun rememberSmartCover(track: Track?, detailed: Boolean = false): Bitmap? {
+    if (track == null) return null
     val context = LocalContext.current
-    val loader = remember { SmartImageLoader.getInstance(context) }
-    // Читаем версию, чтобы после clearCache() этот хук пересоздал состояние и перечитал обложку.
-    val cacheVersion = loader.cacheVersion.intValue
-    val cached = loader.getFromRam(uriString)
-    var bitmap by remember(uriString, cacheVersion) { mutableStateOf(cached) }
-
-    if (bitmap == null) {
-        LaunchedEffect(uriString, cacheVersion) {
-            val loaded = loader.loadCover(uriString)
-            if (loaded != null) {
-                bitmap = loaded
-            }
+    val loader = remember(context) { SmartImageLoader.getInstance(context) }
+    val version = loader.cacheVersion.intValue
+    val key = remember(track) { track.artworkKey }
+    var bitmap by remember(key, version, detailed) { mutableStateOf(loader.getFromRam(track)) }
+    LaunchedEffect(key, version, detailed) {
+        val thumbnail = bitmap ?: loader.loadCover(track) ?: return@LaunchedEffect
+        bitmap = thumbnail
+        if (detailed && maxOf(thumbnail.width, thumbnail.height) >= SmartImageLoader.THUMBNAIL_SIZE) {
+            loader.loadDetailed(track)?.let { bitmap = it }
         }
     }
-
-    return bitmap ?: cached
-}
-
-/**
- * Jetpack Compose хук для прямого получения ImageBitmap без пересчета на каждый кадр.
- */
-@Composable
-fun rememberSmartImageBitmap(uriString: String?): ImageBitmap? {
-    if (uriString == null) return null
-    val context = LocalContext.current
-    val loader = remember { SmartImageLoader.getInstance(context) }
-    // Читаем версию, чтобы после clearCache() этот хук пересоздал состояние и перечитал обложку.
-    val cacheVersion = loader.cacheVersion.intValue
-    val cached = loader.getComposeImageFromRam(uriString)
-    var imageBitmap by remember(uriString, cacheVersion) { mutableStateOf(cached) }
-
-    if (imageBitmap == null) {
-        LaunchedEffect(uriString, cacheVersion) {
-            val loaded = loader.loadCover(uriString)
-            if (loaded != null) {
-                imageBitmap = loader.getComposeImageFromRam(uriString)
-            }
-        }
-    }
-
-    return imageBitmap ?: cached
-}
-
-/**
- * Компонент обложки с использованием SmartImageLoader и плейсхолдером.
- */
-@Composable
-fun SmartArtworkImage(
-    uriString: String?,
-    modifier: Modifier = Modifier,
-    contentDescription: String = "Cover Art"
-) {
-    val imageBitmap = rememberSmartImageBitmap(uriString)
-
-    if (imageBitmap != null) {
-        Image(
-            bitmap = imageBitmap,
-            contentDescription = contentDescription,
-            modifier = modifier,
-            contentScale = ContentScale.Crop
-        )
-    } else {
-        Image(
-            painter = painterResource(id = R.drawable.ic_app_logo),
-            contentDescription = contentDescription,
-            modifier = modifier,
-            contentScale = ContentScale.Crop
-        )
-    }
+    return bitmap
 }

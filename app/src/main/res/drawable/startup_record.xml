@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Круглая версия знака ic_app_logo. Прозрачные поля под системную маску. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="192dp" android:height="192dp"
+    android:viewportWidth="2880" android:viewportHeight="2880">
+    <group android:name="record" android:pivotX="1440" android:pivotY="1440">
+        <group android:translateX="768" android:translateY="768"
+            android:scaleX="1.12" android:scaleY="1.12">
+            <path android:fillColor="#070B15"
+                android:pathData="M600,58a542,542 0,1 0,0 1084a542,542 0,1 0,0 -1084" />
+            <path android:fillColor="#5B0A99"
+                android:pathData="M600,100a500,500 0,1 0,0 1000a500,500 0,1 0,0 -1000" />
+            <path android:fillColor="#FFFFFF"
+                android:pathData="M605,100A500,500 0,0 1,1100 595L847,847A350,350 0,0 1,353 353Z" />
+            <path android:fillColor="#000000"
+                android:pathData="M686,466V262Q686,246 702,246H847Q864,246 864,262V309Q864,324 847,324H828V330H864V335Q864,352 847,352H774Q758,352 758,368V600A159,159 0,1 1,686 466Z" />
+            <path android:fillColor="#FFFFFF"
+                android:pathData="M718,256a20,20 0,1 0,0 40a20,20 0,1 0,0 -40" />
+        </group>
+    </group>
+</vector>

@@ -16,3 +16,16 @@
 local.properties
 .env
 debug.keystore
+keystore.properties
+my-upload-key.jks
+my-upload-key.jks.base64
+*.p12
+*.pepk
+__pycache__/
+*.pyc
+
+# Signing keys and local logs must never be committed
+*.jks
+*.keystore
+*.log
+AGENTS.md

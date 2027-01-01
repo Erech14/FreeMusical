@@ -7,8 +7,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoHTTPD.IHTTPSession
 import fi.iki.elonen.NanoHTTPD.Response
@@ -23,9 +25,10 @@ import java.util.concurrent.TimeUnit
  * Локальный HTTP-сервер (NanoHTTPD), отдающий те же данные и события о текущем треке,
  * что и системный broadcast [TrackBroadcaster].
  *
- * Сервер слушает **только локальный IP** устройства (Wi-Fi / site-local IPv4), поэтому
- * доступен из локальной сети и не публикуется наружу. По умолчанию выключен и
- * управляется из настроек ([TrackApiConfig]).
+ * Сервер слушает loopback (`127.0.0.1`) и, если есть Wi-Fi, локальный IP устройства
+ * (site-local IPv4): loopback нужен плагину exteraGram на том же устройстве, а
+ * site-local — клиентам в локальной сети. Наружу сервер не публикуется.
+ * По умолчанию выключен и управляется из настроек ([TrackApiConfig]).
  *
  * Эндпоинты:
  *  - `GET /status` — мгновенный JSON-снимок состояния (поля те же, что в extras broadcast);
@@ -36,8 +39,11 @@ object TrackHttpServer {
 
     private const val TAG = "HttpServer"
 
+    /** Loopback-адрес: используется плагином exteraGram на том же устройстве. */
+    const val LOOPBACK_HOST = "127.0.0.1"
+
     @Volatile
-    private var server: Server? = null
+    private var servers: List<Server> = emptyList()
 
     @Volatile
     private var runningHost: String? = null
@@ -48,14 +54,27 @@ object TrackHttpServer {
     @Volatile
     private var initialized: Boolean = false
 
+    @Volatile
+    private var appContext: Context? = null
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stateLock = Any()
+    private var requestedPort: Int = -1
+    private var applyJob: Job? = null
+
+    private val _running = MutableStateFlow(false)
+    /** Наблюдаемое состояние сервера для UI (старт/стоп асинхронные). */
+    val running: StateFlow<Boolean> = _running.asStateFlow()
+
     /** Работает ли сервер прямо сейчас. */
-    val isRunning: Boolean get() = server != null
+    val isRunning: Boolean get() = servers.isNotEmpty()
 
     /** Порт, на котором работает сервер (-1, если остановлен). */
     val port: Int get() = runningPort
 
     fun init(context: Context) {
-        // Сервер не требует контекста; метод сохранён для единообразия с остальными интеграциями.
+        // Контекст нужен для чтения asset'а с плагином exteraGram (GET /plugin).
+        appContext = context.applicationContext
         if (initialized) return
         initialized = true
         Logger.debug("TrackHttpServer инициализирован", TAG)
@@ -63,64 +82,108 @@ object TrackHttpServer {
 
     /**
      * Запускает сервер на указанном порту. Идемпотентно: повторный вызов с тем же
-     * портом ничего не делает. Если локального IP нет — сервер не стартует.
+     * портом ничего не делает. Loopback-слушатель поднимается всегда, а
+     * site-local — только при наличии локального IP (Wi-Fi).
      *
      * Сокетные операции выполняются вне главного потока (иначе Android бросает
      * `NetworkOnMainThreadException`).
      */
-    @Synchronized
-    fun start(port: Int): Boolean {
-        if (server != null && runningPort == port) return true
-        return runBlocking(Dispatchers.IO) {
-            stopInternal()
+    fun start(port: Int) {
+        synchronized(stateLock) {
+            requestedPort = port
+            scheduleApplyLocked()
+        }
+    }
 
-            val ip = resolveLocalIpv4()
-            if (ip == null) {
-                Logger.warn("HTTP-сервер не запущен: нет локального IP (подключитесь к Wi-Fi)", TAG)
-                return@runBlocking false
-            }
+    fun stop() {
+        synchronized(stateLock) {
+            requestedPort = -1
+            scheduleApplyLocked()
+        }
+    }
 
-            try {
-                val s = Server(ip, port)
-                s.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
-                server = s
-                runningHost = ip
-                runningPort = port
-                Logger.info("HTTP-сервер запущен: http://$ip:$port/", TAG)
-                true
-            } catch (e: Exception) {
-                Logger.error("Не удалось запустить HTTP-сервер на $ip:$port", e, TAG)
-                server = null
-                runningHost = null
-                runningPort = -1
-                false
+    private fun scheduleApplyLocked() {
+        if (applyJob?.isActive == true) return
+        applyJob = scope.launch {
+            while (true) {
+                val target = synchronized(stateLock) { requestedPort }
+                if (target < 0) {
+                    if (servers.isNotEmpty()) stopInternal()
+                } else if (servers.isEmpty() || runningPort != target) {
+                    startInternal(target)
+                }
+                synchronized(stateLock) {
+                    if (requestedPort == target) {
+                        applyJob = null
+                        return@launch
+                    }
+                }
             }
         }
     }
 
-    @Synchronized
-    fun stop() {
-        runBlocking(Dispatchers.IO) { stopInternal() }
+    /** Синхронный старт на IO-диспетчере (вызывается из applyJob, не с main). */
+    private fun startInternal(port: Int) {
+        stopInternal()
+
+        val ip = resolveLocalIpv4()
+        val started = mutableListOf<Server>()
+
+        // Loopback нужен плагину exteraGram и работает даже без Wi-Fi.
+        try {
+            val loopback = Server(LOOPBACK_HOST, port)
+            loopback.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            started += loopback
+            Logger.info("HTTP-сервер запущен: http://$LOOPBACK_HOST:$port/", TAG)
+        } catch (e: Exception) {
+            Logger.error("Не удалось запустить HTTP-сервер на $LOOPBACK_HOST:$port", e, TAG)
+        }
+
+        if (ip != null) {
+            try {
+                val lan = Server(ip, port)
+                lan.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+                started += lan
+                Logger.info("HTTP-сервер доступен в локальной сети: http://$ip:$port/", TAG)
+            } catch (e: Exception) {
+                Logger.warn("Не удалось открыть HTTP-сервер для локальной сети на $ip:$port: ${e.message}", TAG)
+            }
+        } else {
+            Logger.warn("Локальный IP не найден: HTTP-сервер доступен только через 127.0.0.1", TAG)
+        }
+
+        if (started.isEmpty()) {
+            runningHost = null
+            runningPort = -1
+            servers = emptyList()
+            _running.value = false
+        } else {
+            servers = started
+            runningHost = ip ?: LOOPBACK_HOST
+            runningPort = port
+            _running.value = true
+        }
     }
 
     private fun stopInternal() {
-        server?.let {
+        servers.forEach {
             try {
                 it.stop()
             } catch (e: Exception) {
                 Logger.warn("Ошибка остановки HTTP-сервера: ${e.message}", TAG)
             }
         }
-        server = null
+        servers = emptyList()
         runningHost = null
         runningPort = -1
+        _running.value = false
         SseHub.stop()
     }
 
     /** Базовый URL сервера для отображения в UI (например, `http://192.168.0.5:31414/`). */
     fun currentUrl(): String? {
         val host = runningHost ?: return null
-        if (server == null) return null
+        if (!isRunning) return null
         return "http://$host:$runningPort/"
     }
 
@@ -172,6 +235,7 @@ object TrackHttpServer {
             return when (session.uri) {
                 "/status" -> statusResponse()
                 "/events" -> sseResponse()
+                "/plugin", "/plugin.plugin" -> pluginResponse()
                 "/", "" -> textResponse(indexText(), Response.Status.OK)
                 else -> textResponse("Not found", Response.Status.NOT_FOUND)
             }
@@ -181,14 +245,35 @@ object TrackHttpServer {
             val json = TrackStateStream.snapshot().toJson()
             val response = NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json)
             response.addHeader("Cache-Control", "no-store")
-            response.addHeader("Access-Control-Allow-Origin", "*")
             return response
         }
 
         private fun textResponse(body: String, status: Response.Status): Response {
             val response = NanoHTTPD.newFixedLengthResponse(status, "text/plain; charset=utf-8", body)
-            response.addHeader("Access-Control-Allow-Origin", "*")
             return response
+        }
+
+        /** Отдаёт исходник плагина exteraGram как файл `.plugin` для скачивания. */
+        private fun pluginResponse(): Response {
+            val context = appContext
+                ?: return textResponse("Plugin unavailable", Response.Status.INTERNAL_ERROR)
+            return try {
+                val source = NowPlayingPlugin.source(context)
+                val response = NanoHTTPD.newFixedLengthResponse(
+                    Response.Status.OK,
+                    NowPlayingPlugin.MIME_TYPE,
+                    source,
+                )
+                response.addHeader(
+                    "Content-Disposition",
+                    "attachment; filename=\"${NowPlayingPlugin.FILE_NAME}\"",
+                )
+                response.addHeader("Cache-Control", "no-store")
+                    response
+            } catch (e: Exception) {
+                Logger.error("Не удалось отдать плагин exteraGram", e, TAG)
+                textResponse("Plugin unavailable", Response.Status.INTERNAL_ERROR)
+            }
         }
 
         private fun sseResponse(): Response {
@@ -226,7 +311,6 @@ object TrackHttpServer {
 
             val response = NanoHTTPD.newChunkedResponse(Response.Status.OK, "text/event-stream; charset=utf-8", stream)
             response.addHeader("Cache-Control", "no-cache")
-            response.addHeader("Access-Control-Allow-Origin", "*")
             response.addHeader("X-Accel-Buffering", "no")
             // Один поток на клиента: соединение закрывается, когда поток заканчивается.
             response.closeConnection(true)
@@ -237,6 +321,7 @@ object TrackHttpServer {
             append("FreeMusical track API\n\n")
             append("GET /status  - current track snapshot (JSON)\n")
             append("GET /events  - server-sent events stream (text/event-stream)\n")
+            append("GET /plugin  - exteraGram plugin file (${NowPlayingPlugin.FILE_NAME})\n")
         }
     }
 

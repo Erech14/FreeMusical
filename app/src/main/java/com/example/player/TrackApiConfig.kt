@@ -72,7 +72,8 @@ object TrackApiConfig {
     private fun applyHttp(context: Context) {
         if (isHttpEnabled(context)) {
             TrackHttpServer.start(httpPort(context))
-        } else if (TrackHttpServer.isRunning) {
+        } else {
+            // stop() идемпотентен и отменяет ещё не завершившийся асинхронный старт.
             TrackHttpServer.stop()
         }
     }

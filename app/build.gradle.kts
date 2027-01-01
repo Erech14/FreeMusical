@@ -1,11 +1,27 @@
-import java.util.Base64
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.roborazzi)
-  alias(libs.plugins.secrets)
+}
+
+// Локальный файл с параметрами подписи. В репозиторий не коммитится.
+// providers.fileContents учитывается Gradle configuration cache, поэтому смена
+// пароля в keystore.properties корректно инвалидирует кэш.
+val keystoreProperties = providers.fileContents(
+  rootProject.layout.projectDirectory.file("keystore.properties")
+).asText.orElse("").map { text ->
+  Properties().apply {
+    if (text.isNotBlank()) text.reader().use { load(it) }
+  }
+}.get()
+
+// Приоритет: переменные окружения (CI) -> keystore.properties (локально).
+val signingProperty: (String, String) -> String? = { envName, propertyName ->
+  providers.environmentVariable(envName).orNull?.takeIf { it.isNotBlank() }
+    ?: keystoreProperties.getProperty(propertyName)?.takeIf { it.isNotBlank() }
 }
 
 android {
@@ -13,41 +29,24 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "erech14.freemusical.app"
+    applicationId = "erech14.freemusical"
     minSdk = 24
     targetSdk = 36
-    versionCode = 40
-    versionName = "2.8"
+    versionCode = 51
+    versionName = "3.1"
+    ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
   signingConfigs {
-    // Reconstruct the keystore from base64 if needed to prevent Git corruption issues
-    val keystoreFile = file("${rootDir}/my-upload-key.jks")
-    val base64File = file("${rootDir}/my-upload-key.jks.base64")
-    if (base64File.exists()) {
-      try {
-        val base64Text = base64File.readText().replace("\\s".toRegex(), "")
-        val decodedBytes = Base64.getMimeDecoder().decode(base64Text)
-        keystoreFile.writeBytes(decodedBytes)
-      } catch (e: Exception) {
-        println("Warning: Failed to reconstruct my-upload-key.jks from base64: ${e.message}")
-      }
-    }
-
+    // Параметры подписи берутся из окружения или из keystore.properties (оба варианта
+    // не попадают в git). Если их нет, release-сборка будет неподписанной.
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD") ?: "android"
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD") ?: "android"
-    }
-    getByName("debug") {
-      storeFile = file("${rootDir}/my-upload-key.jks")
-      storePassword = "android"
-      keyAlias = "upload"
-      keyPassword = "android"
+      signingProperty("KEYSTORE_PATH", "storeFile")?.let { storeFile = file(it) }
+      storePassword = signingProperty("STORE_PASSWORD", "storePassword")
+      keyAlias = signingProperty("KEY_ALIAS", "keyAlias") ?: "upload"
+      keyPassword = signingProperty("KEY_PASSWORD", "keyPassword")
     }
   }
 
@@ -56,7 +55,7 @@ android {
       isCrunchPngs = false
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfig = signingConfigs.getByName("release")
+      signingConfig = signingConfigs.getByName("release").takeIf { it.storeFile != null }
     }
   }
   compileOptions {
@@ -70,24 +69,26 @@ android {
   testOptions { unitTests { isIncludeAndroidResources = true } }
 }
 
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
-secrets {
-  propertiesFileName = ".env"
-  defaultPropertiesFileName = ".env.example"
+// Плагин exteraGram лежит рядом с исходниками репозитория и пакуется в APK как
+// asset через сгенерированную папку — без дублирования файла в src/main/assets.
+val syncExteragramPluginAsset = tasks.register<SyncExteragramPluginAsset>("syncExteragramPluginAsset") {
+  sourceFile.set(
+    rootProject.layout.projectDirectory.file("exteragram-plugin/freemusical_now_playing.plugin")
+  )
 }
 
-// Some unused dependencies are commented out below instead of being removed.
-// This makes it easy to add them back in the future if needed.
+androidComponents {
+  onVariants { variant ->
+    variant.sources.assets?.addGeneratedSourceDirectory(
+      syncExteragramPluginAsset,
+      SyncExteragramPluginAsset::outputDir
+    )
+  }
+}
+
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
-  implementation(platform(libs.firebase.bom))
-  // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
-  // implementation(libs.androidx.camera.camera2)
-  // implementation(libs.androidx.camera.core)
-  // implementation(libs.androidx.camera.lifecycle)
-  // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
@@ -95,32 +96,23 @@ dependencies {
   implementation(libs.androidx.compose.ui.graphics)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
-  // implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
-  // implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
-  // implementation(libs.coil.compose)
-  implementation(libs.converter.moshi)
-  implementation(libs.firebase.ai)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.logging.interceptor)
-  implementation(libs.moshi.kotlin)
   implementation(libs.nanohttpd)
-  implementation(libs.okhttp)
-  // implementation(libs.play.services.location)
-  implementation(libs.retrofit)
-  implementation("com.squareup.retrofit2:converter-gson:2.9.0")
-  implementation("com.squareup.okhttp3:logging-interceptor:4.11.0")
+  implementation(libs.onnxruntime)
+  implementation(libs.androidx.work.runtime)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
+  testImplementation(libs.androidx.work.testing)
   testImplementation(libs.roborazzi)
   testImplementation(libs.roborazzi.compose)
   testImplementation(libs.roborazzi.junit.rule)
@@ -132,5 +124,29 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
+}
+
+/**
+ * Копирует исходник плагина exteraGram (Python, расширение `.plugin`) в сгенерированный каталог assets.
+ * Так в APK попадает ровно один файл, а исходник остаётся в `exteragram-plugin/`.
+ */
+abstract class SyncExteragramPluginAsset : DefaultTask() {
+  @get:InputFile
+  abstract val sourceFile: RegularFileProperty
+
+  @get:OutputDirectory
+  abstract val outputDir: DirectoryProperty
+
+  @TaskAction
+  fun sync() {
+    val targetDir = outputDir.get().asFile.resolve("exteragram-plugin")
+    // Удаляем старые копии, чтобы после смены расширения (.py → .plugin)
+    // в assets не оставался устаревший файл.
+    targetDir.deleteRecursively()
+    targetDir.mkdirs()
+    sourceFile.get().asFile.copyTo(
+      targetDir.resolve("freemusical_now_playing.plugin"),
+      overwrite = true
+    )
+  }
 }

@@ -1,6 +1,6 @@
-
 package com.example.player
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -8,31 +8,43 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.example.data.MusicDatabase
 import com.example.data.Track
 import com.example.data.TrackRepository
+import com.example.data.documentPrefix
+import com.example.player.localai.EmbeddingIndex
 import com.example.ui.Logger
 import com.example.util.SmartImageLoader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.RequestBody.Companion.toRequestBody
+private const val DELETED_FOLDER = "deleted_playlist_folder"
 
+data class LibraryStartup(val prepared: Int = 0, val total: Int = 0)
+
+// Фабрика всегда передаёт applicationContext, поэтому утечки Activity здесь нет.
+@SuppressLint("StaticFieldLeak")
 class MusicViewModel(
     private val context: Context,
     private val repository: TrackRepository
 ) : ViewModel() {
 
     private val prefs: SharedPreferences = context.getSharedPreferences("music_player_prefs", Context.MODE_PRIVATE)
+
+    init {
+        // Удалённый каталог больше не используется — убираем оставшийся на устройстве токен.
+        if (prefs.contains("api_token")) {
+            prefs.edit().remove("api_token").apply()
+        }
+    }
 
     // Folder selection state
     private val _selectedFolderUri = MutableStateFlow<String?>(null)
@@ -45,27 +57,33 @@ class MusicViewModel(
     private val _scanCount = MutableStateFlow(0)
     val scanCount = _scanCount.asStateFlow()
 
-    // Permission state
-    private val _isStoragePermissionGranted = MutableStateFlow(false)
-    val isStoragePermissionGranted = _isStoragePermissionGranted.asStateFlow()
+    private val _startup = MutableStateFlow<LibraryStartup?>(null)
+    val startup = _startup.asStateFlow()
+    private var startupTimeout: Job? = null
+    private var coverJob: Job? = null
+    private var scanJob: Job? = null
+    private var scanningUri: Uri? = null
 
-    // Tracks list from Room database, sorted descending by prefix number
-    val tracksState: StateFlow<List<Track>> = repository.allTracks
-        .map { list ->
-            list.sortedByDescending { track ->
-                track.fileName.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
-            }
+    // В Room при смене плейлиста ещё может лежать предыдущая папка. Не показываем
+    // и не прогреваем её под новым заголовком. SAF строит URI от выбранного tree.
+    private val folderTracks = combine(repository.allTracks, selectedFolderUri) { list, folder ->
+        if (folder == null) return@combine null to emptyList<Track>()
+        val prefix = documentPrefix(Uri.parse(folder))
+        folder to list.filter { it.uriString.startsWith(prefix) }.sortedByDescending { track ->
+            track.fileName.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
         }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000),
-            initialValue = emptyList()
-        )
+    }
+        .flowOn(Dispatchers.Default)
+
+    private var lastLibrary: Pair<String?, List<Track>>? = null
+    private val _tracksState = MutableStateFlow<List<Track>>(emptyList())
+    val tracksState = _tracksState.asStateFlow()
 
     // Bridge player engine states
     val currentTrack = MusicPlayerEngine.currentTrack
     val isPlaying = MusicPlayerEngine.isPlaying
     val currentPosition = MusicPlayerEngine.currentPosition
+    internal fun beatWindows(track: Track) = playbackBeats(context, track, MusicPlayerEngine.playbackTick)
     val duration = MusicPlayerEngine.duration
     val isShuffleEnabled = MusicPlayerEngine.isShuffleEnabled
     val mediaError = MusicPlayerEngine.hasMediaError
@@ -80,14 +98,18 @@ class MusicViewModel(
     private val _appLanguage = MutableStateFlow(prefs.getString("app_language", "Cute Russian") ?: "Cute Russian")
     val appLanguage = _appLanguage.asStateFlow()
 
-    private val _apiToken = MutableStateFlow(prefs.getString("api_token", "") ?: "")
-    val apiToken = _apiToken.asStateFlow()
+    val aiModeEnabled = RecommenderManager.aiModeEnabled
+    val isAiSessionActive = RecommenderManager.sessionActive
+    val isAiFallbackActive = RecommenderManager.fallbackActive
 
-    fun setApiToken(token: String) {
-        prefs.edit().putString("api_token", token).apply()
-        _apiToken.value = token
-        Logger.info("API-токен сохранён (длина=${token.length})", tag = "Settings")
+    fun resetAiLearning() = MusicPlayerEngine.resetAiLearning()
+
+    fun setAiModeEnabled(enabled: Boolean) {
+        if (!enabled) MusicPlayerEngine.stopAiPlayback()
+        RecommenderManager.setAiModeEnabled(enabled)
     }
+
+    fun startAiPlayback() = MusicPlayerEngine.startAiPlayback(context)
 
     // Onboarding: shown once on first launch, re-openable from Settings.
     private val _onboardingCompleted = MutableStateFlow(prefs.getBoolean("onboarding_completed", false))
@@ -110,166 +132,6 @@ class MusicViewModel(
         Logger.info("Интерактивный мануал: completed=$completed", tag = "UI")
     }
 
-    // API logic
-    private val _apiTracks = MutableStateFlow<List<com.example.api.TrackRemote>>(emptyList())
-    val apiTracks = _apiTracks.asStateFlow()
-
-    private val _isApiLoading = MutableStateFlow(false)
-    val isApiLoading = _isApiLoading.asStateFlow()
-
-    fun fetchApiTracks() {
-        if (_apiToken.value.isEmpty()) {
-            Logger.warn("fetchApiTracks: токен не задан, запрос отменён", "Network")
-            return
-        }
-        Logger.info("fetchApiTracks: запрос списка треков (token.length=${_apiToken.value.length})", "Network")
-        viewModelScope.launch {
-            _isApiLoading.value = true
-            val start = Logger.now()
-            try {
-                val tracks = com.example.api.ApiClient.apiService.getTracks("Bearer ${_apiToken.value}")
-                Logger.info("fetchApiTracks: получено ${tracks.size} треков", "Network")
-                Logger.logTiming("Network", "Загрузка списка треков", start)
-                _apiTracks.value = tracks
-            } catch (e: Exception) {
-                Logger.error("fetchApiTracks: ошибка запроса списка", e, "Network")
-                withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    android.widget.Toast.makeText(context, "Failed to load tracks: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
-                }
-            } finally {
-                _isApiLoading.value = false
-            }
-        }
-    }
-
-    fun downloadApiTrack(track: com.example.api.TrackRemote) {
-        val folderUriStr = _selectedFolderUri.value ?: run {
-            Logger.warn("downloadApiTrack: папка не выбрана", "Network")
-            return
-        }
-        if (_apiToken.value.isEmpty()) {
-            Logger.warn("downloadApiTrack: токен не задан", "Network")
-            return
-        }
-        Logger.info("downloadApiTrack: '${track.title}' (id=${track.id})", "Network")
-        viewModelScope.launch {
-            val start = Logger.now()
-            try {
-                val response = com.example.api.ApiClient.apiService.downloadTrack("Bearer ${_apiToken.value}", track.id)
-                if (response.isSuccessful) {
-                    val body = response.body() ?: run {
-                        Logger.warn("downloadApiTrack: пустой ответ для '${track.title}'", "Network")
-                        return@launch
-                    }
-                    val uri = Uri.parse(folderUriStr)
-                    val rootDocId = android.provider.DocumentsContract.getTreeDocumentId(uri)
-                    val dirUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(uri, rootDocId)
-                    
-                    // Determine next track number
-                    val existing = tracksState.value.map { it.fileName }
-                    var maxNum = 0
-                    val regex = Regex("^(\\d{3})_.*")
-                    for (name in existing) {
-                        val match = regex.find(name)
-                        if (match != null) {
-                            val num = match.groupValues[1].toIntOrNull() ?: 0
-                            if (num > maxNum) maxNum = num
-                        }
-                    }
-                    val nextNum = maxNum + 1
-                    
-                    // Format file name
-                    val artistNames = track.artists.joinToString("_") { it.name }.replace("/", "-")
-                    val title = track.title.replace("/", "-")
-                    val fileName = String.format("%03d_%s_%s.mp3", nextNum, artistNames, title)
-                    
-                    val newFileUri = android.provider.DocumentsContract.createDocument(
-                        context.contentResolver,
-                        dirUri,
-                        "audio/mpeg",
-                        fileName
-                    )
-                    
-                    if (newFileUri != null) {
-                        context.contentResolver.openOutputStream(newFileUri)?.use { out ->
-                            body.byteStream().use { input ->
-                                input.copyTo(out)
-                            }
-                        }
-                        Logger.info("downloadApiTrack: сохранён '$fileName'", "Network")
-                        Logger.logTiming("Network", "Скачивание '${track.title}'", start)
-                        // Refresh directory
-                        scanDirectory(uri)
-                        withContext(kotlinx.coroutines.Dispatchers.Main) {
-                            android.widget.Toast.makeText(context, "Track downloaded: $fileName", android.widget.Toast.LENGTH_SHORT).show()
-                        }
-                    } else {
-                        Logger.warn("downloadApiTrack: не удалось создать файл '$fileName'", "Network")
-                    }
-                } else {
-                    Logger.error("downloadApiTrack: HTTP ${response.code()} ${response.message()}", "Network")
-                    withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        android.widget.Toast.makeText(context, "Download failed", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } catch (e: Exception) {
-                Logger.error("downloadApiTrack: ошибка скачивания '${track.title}'", e, "Network")
-                withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    android.widget.Toast.makeText(context, "Download error: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
-    fun uploadLocalTrack(track: Track, artists: String, title: String, forRussia: String, under18: String) {
-        if (_apiToken.value.isEmpty()) {
-            Logger.warn("uploadLocalTrack: токен не задан, загрузка отменена", "Network")
-            return
-        }
-        Logger.info("uploadLocalTrack: '${track.fileName}' -> title='$title', artists='$artists'", "Network")
-        viewModelScope.launch {
-            val start = Logger.now()
-            try {
-                val uri = Uri.parse(track.uriString)
-                val inputStream = context.contentResolver.openInputStream(uri) ?: run {
-                    Logger.warn("uploadLocalTrack: не удалось открыть '${track.fileName}'", "Network")
-                    return@launch
-                }
-                val bytes = inputStream.readBytes()
-                Logger.debug("uploadLocalTrack: прочитано ${bytes.size} байт", "Network")
-                val audioMediaType = "audio/mpeg".toMediaTypeOrNull()
-                val textMediaType = "text/plain".toMediaTypeOrNull()
-
-                val requestBody = bytes.toRequestBody(audioMediaType)
-                val part = okhttp3.MultipartBody.Part.createFormData("file", track.fileName, requestBody)
-                
-                val titleBody = title.toRequestBody(textMediaType)
-                val artistsBody = artists.toRequestBody(textMediaType)
-                val forRussiaBody = forRussia.toRequestBody(textMediaType)
-                val under18Body = under18.toRequestBody(textMediaType)
-                
-                com.example.api.ApiClient.apiService.uploadTrack(
-                    "Bearer ${_apiToken.value}",
-                    part,
-                    titleBody,
-                    artistsBody,
-                    forRussiaBody,
-                    under18Body
-                )
-                Logger.info("uploadLocalTrack: успешно загружен '${track.fileName}'", "Network")
-                Logger.logTiming("Network", "Загрузка '${track.fileName}'", start)
-                withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    android.widget.Toast.makeText(context, "Upload successful", android.widget.Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: Exception) {
-                Logger.error("uploadLocalTrack: ошибка загрузки '${track.fileName}'", e, "Network")
-                withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    android.widget.Toast.makeText(context, "Upload failed: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
     fun setAppTheme(theme: Int) {
         prefs.edit().putInt("app_theme", theme).apply()
         _appTheme.value = theme
@@ -287,28 +149,16 @@ class MusicViewModel(
         Logger.info("Язык приложения изменён: $lang", tag = "Settings")
     }
 
-    // Playback control from header
-    fun playSequential() {
-        if (tracksState.value.isEmpty()) {
-            Logger.warn("playSequential: библиотека пуста", tag = "Player")
-            return
-        }
-        Logger.info("Воспроизведение по порядку (${tracksState.value.size} треков)", tag = "Player")
-        if (isShuffleEnabled.value) toggleShuffle()
-        playTrack(tracksState.value.first())
-    }
+    fun playSequential() = MusicPlayerEngine.selectQueueMode(context, shuffle = false)
 
-    fun playRandomly() {
-        if (tracksState.value.isEmpty()) {
-            Logger.warn("playRandomly: библиотека пуста", tag = "Player")
-            return
-        }
-        Logger.info("Случайное воспроизведение (${tracksState.value.size} треков)", tag = "Player")
-        if (!isShuffleEnabled.value) toggleShuffle()
-        playTrack(tracksState.value.random())
-    }
+    fun playRandomly() = MusicPlayerEngine.selectQueueMode(context, shuffle = true)
 
-    data class SimplePlaylist(val id: String, val name: String, val uri: String)
+    data class SimplePlaylist(
+        val id: String,
+        val name: String,
+        val uri: String,
+        val isMain: Boolean = false
+    )
 
     private val _playlists = MutableStateFlow<List<SimplePlaylist>>(emptyList())
     val playlists = _playlists.asStateFlow()
@@ -323,7 +173,16 @@ class MusicViewModel(
             val list = mutableListOf<SimplePlaylist>()
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
-                list.add(SimplePlaylist(obj.getString("id"), obj.getString("name"), obj.getString("uri")))
+                val name = obj.getString("name")
+                val legacyMain = name == "Main" || name == "Главный" || name == "Главный :3"
+                list.add(
+                    SimplePlaylist(
+                        id = obj.getString("id"),
+                        name = name,
+                        uri = obj.getString("uri"),
+                        isMain = obj.optBoolean("isMain", false) || legacyMain
+                    )
+                )
             }
             _playlists.value = list
         } catch (e: Exception) {
@@ -338,6 +197,7 @@ class MusicViewModel(
             obj.put("id", it.id)
             obj.put("name", it.name)
             obj.put("uri", it.uri)
+            obj.put("isMain", it.isMain)
             arr.put(obj)
         }
         prefs.edit().putString("playlists_json", arr.toString()).apply()
@@ -353,12 +213,43 @@ class MusicViewModel(
     }
 
     fun deletePlaylist(id: String) {
+        val removed = _playlists.value.find { it.id == id } ?: return
         val newList = _playlists.value.filter { it.id != id }
         savePlaylists(newList)
         if (_defaultPlaylistId.value == id) {
             setDefaultPlaylist(null)
         }
+        val prefix = documentPrefix(Uri.parse(removed.uri))
+        if (newList.none { documentPrefix(Uri.parse(it.uri)) == prefix }) {
+            if (selectedPrefix() == prefix) {
+                // Удаление активного плейлиста не закрывает открытую библиотеку.
+                prefs.edit().putString(DELETED_FOLDER, prefix).apply()
+            } else {
+                forgetFolder(prefix)
+            }
+        }
         Logger.info("Плейлист удалён: id=$id (осталось ${newList.size})", tag = "Playlist")
+    }
+
+    private fun selectedPrefix() = selectedFolderUri.value?.let { documentPrefix(Uri.parse(it)) }
+
+    private fun cleanupDeletedFolder() {
+        val prefix = prefs.getString(DELETED_FOLDER, null) ?: return
+        if (selectedPrefix() == prefix) return
+        prefs.edit().remove(DELETED_FOLDER).apply()
+        if (_playlists.value.none { documentPrefix(Uri.parse(it.uri)) == prefix }) forgetFolder(prefix)
+    }
+
+    private fun forgetFolder(prefix: String) {
+        viewModelScope.launch {
+            try {
+                repository.forgetFolder(prefix)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.error("Не удалось удалить индекс плейлиста", e, "Playlist")
+            }
+        }
     }
 
     fun setDefaultPlaylist(id: String?) {
@@ -384,29 +275,74 @@ class MusicViewModel(
         if (startupUriStr != null) {
             val uri = Uri.parse(startupUriStr)
             if (hasPersistedPermission(uri)) {
+                beginStartup()
                 _selectedFolderUri.value = startupUriStr
                 Logger.info("Восстановлена папка из настроек: $startupUriStr", tag = "Storage")
                 scanDirectory(uri)
             }
         }
-        
-        // Listen to tracks database, sync player playlist and preload covers into RAM
+
+        cleanupDeletedFolder()
         viewModelScope.launch {
-            tracksState.collect { tracks ->
-                MusicPlayerEngine.setPlaylist(tracks)
-                if (tracks.isNotEmpty()) {
-                    // Fire-and-forget on a bounded thread pool so a large scan does not
-                    // block this collector or starve the UI thread while scrolling.
-                    SmartImageLoader.getInstance(context).preloadCoversAsync(tracks)
+            // Ждём фактический ответ Room и отбрасываем запоздалый результат другой папки.
+            combine(folderTracks, aiModeEnabled) { library, enabled -> library to enabled }
+                .collect { (library, enabled) ->
+                    val (folder, tracks) = library
+                    if (folder != selectedFolderUri.value) return@collect
+                    val initial = lastLibrary == null
+                    lastLibrary = library
+                    publishLibrary(tracks, enabled && folder != null, initial)
                 }
+        }
+    }
+
+    private fun publishLibrary(tracks: List<Track>, enabled: Boolean, initial: Boolean = false) {
+        EmbeddingIndex.update(context, tracks, enabled)
+        if (!initial && _tracksState.value == tracks) return
+        _tracksState.value = tracks
+        MusicPlayerEngine.setPlaylist(tracks)
+        coverJob?.cancel()
+        if (tracks.isNotEmpty()) prepareCovers(tracks)
+    }
+
+    private fun beginStartup() {
+        startupTimeout?.cancel()
+        _startup.value = LibraryStartup()
+        // Если провайдер папки долго не отвечает, оставляем сканирование
+        // на экране библиотеки и открываем доступ к навигации.
+        startupTimeout = viewModelScope.launch {
+            delay(2_000)
+            _startup.value = null
+        }
+    }
+
+    private fun prepareCovers(tracks: List<Track>) {
+        coverJob = viewModelScope.launch {
+            // Не задерживаем открытие готового списка из-за медленного SAF.
+            // При попадании в кэш открываем его сразу после первого окна.
+            val limit = if (_startup.value != null) launch {
+                delay(600)
+                _startup.value = null
+            } else null
+            try {
+                SmartImageLoader.getInstance(context).preloadCovers(tracks) { done, total ->
+                    _startup.update { current ->
+                        if (!isActive || current == null) current
+                        else if (done == total) null else LibraryStartup(done, total)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.warn("Прогрев обложек прерван: ${e.message}", tag = "Covers")
+            } finally {
+                limit?.cancel()
+                if (isActive) _startup.value = null
             }
         }
     }
 
-    fun setPermissionGranted(isGranted: Boolean) {
-        _isStoragePermissionGranted.value = isGranted
-        Logger.info("Разрешение на доступ к файлам: ${if (isGranted) "выдано" else "не выдано"}", tag = "Storage")
-    }
+    fun dismissStartup() { _startup.value = null }
 
     private fun hasPersistedPermission(uri: Uri): Boolean {
         val persistedPermissions = context.contentResolver.persistedUriPermissions
@@ -414,6 +350,7 @@ class MusicViewModel(
     }
 
     fun selectFolder(uri: Uri) {
+        if (isAiSessionActive.value && _selectedFolderUri.value != null) return
         Logger.info("Выбрана папка: $uri", tag = "Storage")
         try {
             // Take dynamic persistent permissions so SAF works across restarts
@@ -423,7 +360,15 @@ class MusicViewModel(
             // Save in prefs
             val uriString = uri.toString()
             prefs.edit().putString("selected_folder_uri", uriString).apply()
-            _selectedFolderUri.value = uriString
+            if (_selectedFolderUri.value != uriString) {
+                _selectedFolderUri.value = uriString
+                beginStartup()
+                // Сразу исключаем старую очередь. При быстром A → B → A StateFlow
+                // может объединить события, поэтому восстанавливаем последний ответ Room.
+                val cached = lastLibrary?.takeIf { it.first == uriString }?.second.orEmpty()
+                publishLibrary(cached, aiModeEnabled.value)
+            }
+            cleanupDeletedFolder()
 
             // Trigger scanner
             scanDirectory(uri)
@@ -433,9 +378,9 @@ class MusicViewModel(
     }
 
     private fun createMainPlaylistIfNeeded(uri: Uri) {
-        val hasMain = _playlists.value.any { it.name == "Main" || it.name == "Главный" || it.name == "Главный :3" }
+        val hasMain = _playlists.value.any { it.isMain }
         if (!hasMain) {
-            val name = when(_appLanguage.value) {
+            val name = when (_appLanguage.value) {
                 "Russian" -> "Главный"
                 "Cute Russian" -> "Главный :3"
                 else -> "Main"
@@ -443,7 +388,7 @@ class MusicViewModel(
             // Add playlist
             val newList = _playlists.value.toMutableList()
             val id = java.util.UUID.randomUUID().toString()
-            val newPlaylist = SimplePlaylist(id, name, uri.toString())
+            val newPlaylist = SimplePlaylist(id, name, uri.toString(), isMain = true)
             newList.add(newPlaylist)
             savePlaylists(newList)
 
@@ -454,40 +399,43 @@ class MusicViewModel(
         }
     }
 
-    fun scanDirectory(uri: Uri) {
-        if (_isScanning.value) {
-            Logger.warn("scanDirectory: сканирование уже идёт, новый запуск пропущен ($uri)", tag = "Scanner")
-            return
-        }
+    fun scanDirectory(uri: Uri): Job {
+        scanJob?.takeIf { it.isActive && scanningUri == uri }?.let { return it }
+        scanJob?.cancel()
+        scanningUri = uri
         Logger.info("Сканирование каталога: $uri", tag = "Scanner")
-        viewModelScope.launch {
+        return viewModelScope.launch {
             _isScanning.value = true
-            _scanCount.value = 0
             val start = Logger.now()
+            var count = 0
+            try {
+                val scan = repository.scanAndStore(uri)
+                count = scan.tracks.size
+                if (scan.isComplete) EmbeddingIndex.retryUnavailable()
+                _scanCount.value = count
+                Logger.info("Сканирование завершено: найдено $count треков", tag = "Scanner")
+                Logger.logTiming("Scanner", "Обход каталога", start)
 
-            val existingTracks = tracksState.value.associateBy { it.uriString }
-            Logger.debug("В кэше уже ${existingTracks.size} треков", tag = "Scanner")
-            // Perform SAF content resolver crawl BEFORE clearing the library
-            val discovered = repository.scanDirectoryForMusic(uri, existingTracks)
-
-            // Cache found files in local SQLite. We only clear and update if we successfully found files,
-            // otherwise we retain existing files so they don't disappear on restarts.
-            if (discovered.isNotEmpty()) {
-                repository.replaceAll(discovered)
-                _scanCount.value = discovered.size
-            } else {
-                _scanCount.value = tracksState.value.size
-                Logger.warn("Сканирование не нашло файлов — библиотека оставлена без изменений", tag = "Scanner")
+                createMainPlaylistIfNeeded(uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.error("Ошибка сканирования каталога $uri", e, "Scanner")
+            } finally {
+                if (isActive) {
+                    _isScanning.value = false
+                    if (count == 0) _startup.value = null
+                }
             }
-            Logger.info("Сканирование завершено: найдено ${_scanCount.value} треков", tag = "Scanner")
-            Logger.logTiming("Scanner", "Обход каталога", start)
-
-            createMainPlaylistIfNeeded(uri)
-            _isScanning.value = false
-        }
+        }.also { scanJob = it }
     }
 
     fun changeFolder() {
+        if (isAiSessionActive.value) return
+        scanJob?.cancel()
+        coverJob?.cancel()
+        _isScanning.value = false
+        _startup.value = null
         // Clear prefs, Room database, and stop active music standard releases
         val savedUri = _selectedFolderUri.value
         if (savedUri != null) {
@@ -500,11 +448,13 @@ class MusicViewModel(
             }
         }
         
-        MusicPlayerEngine.release()
+        MusicPlayerEngine.release(PlaybackEnd.LIBRARY_RESET)
         Logger.info("Сброс папки, библиотека очищена", tag = "Storage")
         
         prefs.edit().remove("selected_folder_uri").apply()
         _selectedFolderUri.value = null
+        publishLibrary(emptyList(), enabled = false)
+        cleanupDeletedFolder()
         
         viewModelScope.launch {
             repository.clearLibrary()
@@ -536,6 +486,7 @@ class MusicViewModel(
     }
     
     fun stopPlayback() {
+        MusicPlayerEngine.stopAiPlayback()
         Logger.info("Остановка воспроизведения (из UI)", tag = "Player")
         MusicPlayerEngine.release()
     }
@@ -548,6 +499,7 @@ class MusicViewModel(
         super.onCleared()
         // Note: we keeping player instances connected, but we can call general releases if necessary.
     }
+
 }
 
 // ViewModel factory for simple injection

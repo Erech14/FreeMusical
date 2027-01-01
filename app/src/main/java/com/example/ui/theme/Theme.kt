@@ -1,50 +1,65 @@
-
 package com.example.ui.theme
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme =
+private val DarkColorScheme = run {
+  val p = DarkGlassPalette
   darkColorScheme(
-    primary = Color(0xFF118270),
-    onPrimary = Color.Black,
-    secondary = Color(0xFF16A085),
-    background = Color.Black,
-    surface = Color(0xFF121212),
-    onBackground = Color.White,
-    onSurface = Color.White,
-    surfaceVariant = Color(0xFF1E1E1E),
-    onSurfaceVariant = Color.LightGray
+    primary = p.accent,
+    onPrimary = p.onAccent,
+    secondary = p.iris,
+    onSecondary = Color.White,
+    tertiary = p.amber,
+    onTertiary = Color(0xFF1B1206),
+    background = p.bgTop,
+    onBackground = p.textPrimary,
+    surface = p.bgBottom,
+    onSurface = p.textPrimary,
+    surfaceVariant = p.matteFill,
+    onSurfaceVariant = p.textSecondary,
+    outline = p.glassBorder,
+    outlineVariant = Color.White.copy(alpha = 0.10f),
+    error = p.danger,
+    onError = Color.White,
+    errorContainer = Color(0xFF4A1320),
+    onErrorContainer = Color(0xFFFFD5DA)
   )
+}
 
-private val LightColorScheme =
+private val LightColorScheme = run {
+  val p = LightGlassPalette
   lightColorScheme(
-    primary = Color(0xFF004D40), // Dark Teal for high contrast
+    primary = p.accent,
     onPrimary = Color.White,
-    secondary = Color(0xFF00332C),
-    background = Color.White,
-    surface = Color.White,
-    onBackground = Color.Black,
-    onSurface = Color.Black,
-    surfaceVariant = Color(0xFFEEEEEE),
-    onSurfaceVariant = Color.Black,
-    outline = Color(0xFF1C1C1E)
+    secondary = p.iris,
+    onSecondary = Color.White,
+    tertiary = p.amber,
+    onTertiary = Color(0xFF2A1604),
+    background = p.bgTop,
+    onBackground = p.textPrimary,
+    surface = p.bgBottom,
+    onSurface = p.textPrimary,
+    surfaceVariant = Color(0xFFE9EEF9),
+    onSurfaceVariant = p.textSecondary,
+    outline = Color(0xFFB9C4DA),
+    outlineVariant = Color(0xFFD7DEEC),
+    error = p.danger,
+    onError = Color.White,
+    errorContainer = Color(0xFFFFDADF),
+    onErrorContainer = Color(0xFF5A0F1B)
   )
+}
 
 @Composable
 fun MyApplicationTheme(
   appTheme: Int = 0, // 0: Dark, 1: Light, 2: Adaptive
   darkTheme: Boolean = isSystemInDarkTheme(),
-  // Dynamic color is available on Android 12+
-  dynamicColor: Boolean = true,
+  dynamicColor: Boolean = false,
   content: @Composable () -> Unit,
 ) {
   val isDark = when (appTheme) {
@@ -52,16 +67,11 @@ fun MyApplicationTheme(
     1 -> false
     else -> darkTheme
   }
-
-  val colorScheme =
-    when {
-      appTheme == 2 && dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-        val context = LocalContext.current
-        if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-      }
-      isDark -> DarkColorScheme
-      else -> LightColorScheme
-    }
-
-  MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+  ProvideGlassAccessibility {
+    MaterialTheme(
+      colorScheme = if (isDark) DarkColorScheme else LightColorScheme,
+      typography = Typography,
+      content = content
+    )
+  }
 }
