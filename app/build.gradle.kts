@@ -29,7 +29,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "erech14.freemusical"
+    applicationId = "erech14.freemusical.app"
     minSdk = 24
     targetSdk = 36
     versionCode = 51
