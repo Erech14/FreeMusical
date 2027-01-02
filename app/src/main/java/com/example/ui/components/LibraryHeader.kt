@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.GlassActionButton
+import com.example.ui.OptionalPlaybackUi
 import com.example.ui.Strings
 import com.example.ui.theme.*
 
@@ -48,6 +49,8 @@ internal fun LibraryHeader(
     hasTracks: Boolean = true,
     activeMode: PlaybackMode? = null
 ) {
+    val extraModeLabel = if (aiEnabled) OptionalPlaybackUi.buttonLabel(language) else null
+    val hasExtraMode = extraModeLabel != null
     val field = if (LocalGlassAccessibility.current.reduceTransparency) glass.inputFill
         else glass.inputFill.copy(.66f)
     val shape = RoundedCornerShape(20.dp)
@@ -68,7 +71,7 @@ internal fun LibraryHeader(
         val labels = listOfNotNull(
             Strings.get("play_in_order", language),
             Strings.get("play_shuffle", language),
-            if (aiEnabled) Strings.get("ai_button", language) else null
+            extraModeLabel
         )
         val measurer = rememberTextMeasurer()
         val wide = maxWidth >= 480.dp && LocalConfiguration.current.screenHeightDp < 480
@@ -76,7 +79,7 @@ internal fun LibraryHeader(
         val searchMin = 160.dp + if (onChangeFolder != null) 128.dp else 64.dp
         val modesWidth = if (wide) {
             val available = maxWidth - 12.dp
-            minOf(available * (if (aiEnabled) .54f else .46f), available - searchMin)
+            minOf(available * (if (hasExtraMode) .54f else .46f), available - searchMin)
         } else maxWidth
         val gap = 6.dp
         val room = modesWidth - gap * (labels.size - 1)
@@ -146,7 +149,7 @@ internal fun LibraryHeader(
             // оставляем у обычных режимов только иконки с доступными названиями.
             val icons = total + 22.dp * labels.size <= room
             val names = total <= room
-            val aiName = aiEnabled && (names || widths.last() + 96.dp <= room)
+            val aiName = hasExtraMode && (names || widths.last() + 96.dp <= room)
             val aiIcon = icons || (!names && (!aiName || widths.last() + 118.dp <= room))
             val extra = (room - total) / labels.size
             Row(Modifier.width(modesWidth), verticalAlignment = Alignment.CenterVertically,
@@ -174,15 +177,15 @@ internal fun LibraryHeader(
                     floating = true, compact = true, textStyle = type, showLabel = names,
                     modifier = button(1).target("play_shuffle").mode(PlaybackMode.SHUFFLE)
                 )
-                if (aiEnabled) {
+                if (hasExtraMode) {
                     GlassActionButton(
                         text = labels[2],
-                        icon = if (aiIcon) Icons.Default.AutoAwesome else null,
+                        icon = if (aiIcon) OptionalPlaybackUi.buttonIcon else null,
                         onClick = onAi,
                         palette = glass,
                         enabled = hasTracks,
                         floating = true, compact = true, textStyle = type, showLabel = aiName,
-                        modifier = button(2).testTag("ai_button").mode(PlaybackMode.AI)
+                        modifier = button(2).testTag(OptionalPlaybackUi.buttonTag).mode(PlaybackMode.AI)
                     )
                 }
             }

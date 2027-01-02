@@ -2,7 +2,7 @@ name: Android CI Build
 
 on:
   push:
-    branches: [main, master]
+    branches: ['**']
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -25,19 +25,46 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon
+      - name: Run unit tests for both variants
+        run: ./gradlew testWithAiDebugUnitTest testStandardDebugUnitTest --no-daemon
 
-      - name: Build unsigned release
-        if: github.repository == 'Erech14/FreeMusical' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: ./gradlew assembleRelease --no-daemon
+      - name: Build both unsigned release APKs
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p unsigned/with-ai unsigned/standard
+          cp app/build/outputs/apk/withAi/release/app-withAi-release-unsigned.apk unsigned/with-ai/erech14.freemusical.app.apk
+          cp app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk unsigned/standard/erech14.freemusical.app.apk
 
-      - name: Transfer unsigned APK to signing job
-        if: github.repository == 'Erech14/FreeMusical' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      - name: Check release APK contents
+        if: github.event_name != 'pull_request'
+        run: |
+          python3 - <<'PYTHON'
+          from zipfile import ZipFile
+
+          apk = "erech14.freemusical.app.apk"
+          with ZipFile(f"unsigned/with-ai/{apk}") as with_ai, ZipFile(f"unsigned/standard/{apk}") as standard:
+              assert "assets/msd-musicnn-1.onnx" in with_ai.namelist()
+              assert any("libonnxruntime" in name for name in with_ai.namelist())
+              assert not any("msd-musicnn" in name or "onnxruntime" in name for name in standard.namelist())
+              markers = (b"Lmusic/ai/", b"/localai/", b"Landroidx/work/", b"Lai/onnxruntime/",
+                         b"AiListeningScreen", b"AiSubmenuScreen", "ИИ-подбор".encode())
+              for name in standard.namelist():
+                  if name.endswith(".dex"):
+                      dex = standard.read(name)
+                      assert not any(marker in dex for marker in markers), name
+              manifest = standard.read("AndroidManifest.xml").replace(b"\x00", b"")
+              assert b"EmbeddingIndexService" not in manifest
+          PYTHON
+
+      - name: Upload unsigned APKs
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-apk
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          name: unsigned-apks
+          path: unsigned/
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -53,7 +80,8 @@ jobs:
       # На этом runner нет исходников проекта. Ключ доступен только на этапе подписи.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unsigned-apk
+          name: unsigned-apks
+          path: unsigned
 
       - name: Check package and locate signing tools
         shell: bash
@@ -62,9 +90,16 @@ jobs:
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | sort -V | tail -1)
           test -x "$tools/apksigner"
           echo "$tools" >> "$GITHUB_PATH"
-          "$tools/aapt" dump badging app-release-unsigned.apk | grep "^package: name='erech14.freemusical.app' "
+          apk=erech14.freemusical.app.apk
+          metadata() {
+            "$tools/aapt" dump badging "$1" | sed -n '/^package: /p'
+          }
+          with_ai=$(metadata "unsigned/with-ai/$apk")
+          standard=$(metadata "unsigned/standard/$apk")
+          [[ "$with_ai" == "package: name='erech14.freemusical.app' "* ]]
+          test "$with_ai" = "$standard"
 
-      - name: Sign release APK
+      - name: Sign both release APKs
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -78,9 +113,13 @@ jobs:
           trap 'rm -f -- "$keystore"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset KEYSTORE_BASE64
-          apksigner sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
-            --out app-release.apk app-release-unsigned.apk
+          apk=erech14.freemusical.app.apk
+          for variant in with-ai standard; do
+            mkdir -p "signed/$variant"
+            apksigner sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+              --out "signed/$variant/$apk" "unsigned/$variant/$apk"
+          done
 
       - name: Verify signature and match FreeMusical certificate
         shell: bash
@@ -88,16 +127,20 @@ jobs:
           set -euo pipefail
           expected=4e1626d1aedaa6c741daaaa199b7f68759fb9e946bda94dc2c804b3593b5ca4c
           # В Build Tools 37 префикс обозначает схему подписи (V2, V3), в 36 — номер подписанта.
-          actual=$(apksigner verify --print-certs app-release.apk |
-            awk '/^Signer #[0-9]+ certificate SHA-256 digest: |^V[0-9.]+ Signer: certificate SHA-256 digest: / {print $NF}' |
-            sort -u)
-          test "$actual" = "$expected"
-          echo "Verified FreeMusical SHA-256: $actual"
+          for variant in with-ai standard; do
+            actual=$(apksigner verify --print-certs "signed/$variant/erech14.freemusical.app.apk" |
+              awk '/^Signer #[0-9]+ certificate SHA-256 digest: |^V[0-9.]+ Signer: certificate SHA-256 digest: / {print $NF}' |
+              sort -u)
+            test "$actual" = "$expected"
+            echo "Verified FreeMusical SHA-256 ($variant): $actual"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-apk
-          path: app-release.apk
+          name: release-apks
+          path: |
+            signed/with-ai/erech14.freemusical.app.apk
+            signed/standard/erech14.freemusical.app.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

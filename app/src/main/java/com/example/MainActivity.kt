@@ -13,21 +13,15 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.view.WindowCompat
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
 import com.example.data.MusicDatabase
 import com.example.data.TrackRepository
 import com.example.player.MusicViewModel
 import com.example.player.MusicViewModelFactory
-import com.example.player.localai.EmbeddingIndex
-import com.example.player.localai.EmbeddingIndexService
+import com.example.player.PlaybackRecommendations
 import com.example.ui.MainScreen
 import com.example.ui.Logger
 import com.example.ui.theme.MyApplicationTheme
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val database by lazy { MusicDatabase.getDatabase(applicationContext) }
@@ -48,13 +42,7 @@ class MainActivity : ComponentActivity() {
             window.isNavigationBarContrastEnforced = false
         }
 
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                EmbeddingIndex.foregroundRequest.filterNotNull().collect { requiresPower ->
-                    EmbeddingIndexService.start(this@MainActivity, requiresPower)
-                }
-            }
-        }
+        PlaybackRecommendations.observeActivity(this)
 
         setContent {
             val appTheme by viewModel.appTheme.collectAsStateWithLifecycle()

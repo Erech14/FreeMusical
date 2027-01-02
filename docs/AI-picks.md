@@ -34,7 +34,7 @@ ONNX Runtime Android 1.22.0 поддерживает minSdk 24, использу
 ## Проверки
 
 ```bash
-./gradlew assembleDebug testDebugUnitTest assembleDebugAndroidTest
+./gradlew assembleWithAiDebug testWithAiDebugUnitTest assembleWithAiDebugAndroidTest
 ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.example.MusicnnAndroidTest
 ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.example.PlaybackBeatsAndroidTest
 ```

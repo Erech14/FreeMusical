@@ -1,6 +1,7 @@
 package com.example.player.localai
 
 import com.example.data.Track
+import com.example.player.PlaybackSelection
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -8,7 +9,7 @@ import java.util.UUID
 import music.ai.v4.AndroidRLMusic
 import music.ai.v4.RLRecommender as RL
 
-internal data class Choice(val track: Track, val action: RL.Track, val state: RL.State)
+internal data class Choice(override val track: Track, val action: RL.Track, val state: RL.State) : PlaybackSelection
 
 private data class Pending(
     val uuid: String,

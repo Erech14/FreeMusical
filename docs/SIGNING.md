@@ -73,21 +73,31 @@ keyPassword=<пароль>
 
 ```bash
 $ANDROID_HOME/build-tools/<version>/apksigner verify --print-certs \
-  app/build/outputs/apk/release/app-release.apk
+  app/build/outputs/apk/withAi/release/app-withAi-release.apk
+$ANDROID_HOME/build-tools/<version>/apksigner verify --print-certs \
+  app/build/outputs/apk/standard/release/app-standard-release.apk
 ```
 
 ## Подпись в GitHub Actions
 
-В `Erech14/FreeMusical` каждый push в `main` запускает Android CI Build. Приватный `Erech14/FreeMusical-private` также сохраняет собственную подпись тем же сертификатом.
-Для ручной сборки выберите Actions → Android CI Build → Run workflow → main.
-После успешной проверки скачайте артефакт **release-apk** и извлеките `app-release.apk`.
-Срок хранения артефакта составляет 14 дней. Для обновления установленной release-версии
-используйте именно этот APK. Артефакт `unsigned-apk` нужен только для передачи на этап подписи.
+Каждый push в ветку запускает Android CI Build, который тестирует и собирает оба варианта.
+В `Erech14/FreeMusical` после push в `main` этап `sign` подписывает оба APK одним ключом
+FreeMusical и проверяет отпечаток сертификата, идентификатор пакета и совпадение версий.
+У приватного `Erech14/FreeMusical-private` свой процесс подписи с тем же сертификатом.
+Для ручной подписанной сборки выберите Actions → Android CI Build → Run workflow → main.
 
-Сборка Gradle и тесты работают на JDK 21 без доступа к ключу. Отдельная задача
-`sign` запускается на чистом runner без checkout и подписывает APK через `apksigner`.
-Она проверяет идентификатор пакета и SHA-256 сертификата FreeMusical перед выгрузкой.
-Для pull request запускаются только JVM-тесты (`testDebugUnitTest`) без сборки APK.
+Артефакт **release-apks** хранится 14 дней и содержит два файла с одинаковым именем:
+
+- `with-ai/erech14.freemusical.app.apk` — с ИИ-подбором.
+- `standard/erech14.freemusical.app.apk` — обычная сборка.
+
+Чтобы сменить вариант, установите нужный APK поверх текущего. При совпадении сертификата
+Android разрешает обновление с тем же или более высоким `versionCode`, сохраняя данные приложения.
+У двух APK из одного запуска `versionCode` совпадает.
+
+Сборка и тесты работают на JDK 21. Артефакт `unsigned-apks` содержит оба неподписанных файла,
+а ключ доступен лишь задаче `sign`, которая запускается отдельно без checkout исходников.
+На pull request запускаются JVM-тесты обоих вариантов.
 
 В каждом репозитории отдельное окружение GitHub Actions `android-signing` разрешено только для ветки `main`.
 В нём хранятся секреты `KEYSTORE_BASE64` (содержимое файла .p12 в Base64),

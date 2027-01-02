@@ -4,14 +4,12 @@ package com.example.data
 import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
-import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [Track::class, TrackEmbedding::class], version = 4, exportSchema = false)
-abstract class MusicDatabase : RoomDatabase() {
+@Database(entities = [Track::class, LibraryCacheRecord::class], version = 4, exportSchema = false)
+abstract class MusicDatabase : LibraryDatabase() {
     abstract fun trackDao(): TrackDao
-    abstract fun embeddingDao(): EmbeddingDao
 
     companion object {
         val MIGRATION_3_4 = object : Migration(3, 4) {

@@ -11,7 +11,6 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.Track
 import com.example.data.TrackRepository
 import com.example.data.documentPrefix
-import com.example.player.localai.EmbeddingIndex
 import com.example.ui.Logger
 import com.example.util.SmartImageLoader
 import kotlinx.coroutines.CancellationException
@@ -83,7 +82,6 @@ class MusicViewModel(
     val currentTrack = MusicPlayerEngine.currentTrack
     val isPlaying = MusicPlayerEngine.isPlaying
     val currentPosition = MusicPlayerEngine.currentPosition
-    internal fun beatWindows(track: Track) = playbackBeats(context, track, MusicPlayerEngine.playbackTick)
     val duration = MusicPlayerEngine.duration
     val isShuffleEnabled = MusicPlayerEngine.isShuffleEnabled
     val mediaError = MusicPlayerEngine.hasMediaError
@@ -98,15 +96,15 @@ class MusicViewModel(
     private val _appLanguage = MutableStateFlow(prefs.getString("app_language", "Cute Russian") ?: "Cute Russian")
     val appLanguage = _appLanguage.asStateFlow()
 
-    val aiModeEnabled = RecommenderManager.aiModeEnabled
-    val isAiSessionActive = RecommenderManager.sessionActive
-    val isAiFallbackActive = RecommenderManager.fallbackActive
+    val aiModeEnabled = PlaybackRecommendations.aiModeEnabled
+    val isAiSessionActive = PlaybackRecommendations.sessionActive
+    val isAiFallbackActive = PlaybackRecommendations.fallbackActive
 
     fun resetAiLearning() = MusicPlayerEngine.resetAiLearning()
 
     fun setAiModeEnabled(enabled: Boolean) {
         if (!enabled) MusicPlayerEngine.stopAiPlayback()
-        RecommenderManager.setAiModeEnabled(enabled)
+        PlaybackRecommendations.setAiModeEnabled(enabled)
     }
 
     fun startAiPlayback() = MusicPlayerEngine.startAiPlayback(context)
@@ -297,7 +295,7 @@ class MusicViewModel(
     }
 
     private fun publishLibrary(tracks: List<Track>, enabled: Boolean, initial: Boolean = false) {
-        EmbeddingIndex.update(context, tracks, enabled)
+        PlaybackRecommendations.updateLibrary(context, tracks, enabled)
         if (!initial && _tracksState.value == tracks) return
         _tracksState.value = tracks
         MusicPlayerEngine.setPlaylist(tracks)
@@ -411,7 +409,7 @@ class MusicViewModel(
             try {
                 val scan = repository.scanAndStore(uri)
                 count = scan.tracks.size
-                if (scan.isComplete) EmbeddingIndex.retryUnavailable()
+                if (scan.isComplete) PlaybackRecommendations.retryUnavailable()
                 _scanCount.value = count
                 Logger.info("Сканирование завершено: найдено $count треков", tag = "Scanner")
                 Logger.logTiming("Scanner", "Обход каталога", start)

@@ -32,11 +32,17 @@ android {
     applicationId = "erech14.freemusical.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 51
-    versionName = "3.1"
+    versionCode = 52
+    versionName = "3.2.0"
     ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  flavorDimensions += "features"
+  productFlavors {
+    create("withAi") { dimension = "features" }
+    create("standard") { dimension = "features" }
   }
 
   signingConfigs {
@@ -104,15 +110,15 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.nanohttpd)
-  implementation(libs.onnxruntime)
-  implementation(libs.androidx.work.runtime)
+  "withAiImplementation"(libs.onnxruntime)
+  "withAiImplementation"(libs.androidx.work.runtime)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
-  testImplementation(libs.androidx.work.testing)
+  "testWithAiImplementation"(libs.androidx.work.testing)
   testImplementation(libs.roborazzi)
   testImplementation(libs.roborazzi.compose)
   testImplementation(libs.roborazzi.junit.rule)

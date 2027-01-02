@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.player.MusicViewModel
 import com.example.ui.Logger
+import com.example.ui.OptionalPlaybackUi
 import com.example.ui.Strings
 import com.example.ui.theme.glassDialog
 import com.example.ui.theme.glassPalette
@@ -77,7 +78,7 @@ private enum class SettingsPage {
     STATISTICS,
     LOGS,
     INTEGRATIONS,
-    AI
+    PLAYBACK
 }
 
 private data class LanguageChoice(val value: String, val labelKey: String)
@@ -90,7 +91,7 @@ private val languageChoices = listOf(
 
 /**
  * Вкладка «Настройки»: компактные смысловые группы, а плотные разделы
- * (ИИ-подбор, статистика, логи, интеграции) открываются отдельными экранами.
+ * (статистика, логи, интеграции) открываются отдельными экранами.
  */
 @Composable
 fun SettingsScreen(
@@ -133,7 +134,7 @@ fun SettingsScreen(
             onOpenStatistics = { page = SettingsPage.STATISTICS },
             onOpenLogs = { page = SettingsPage.LOGS },
             onOpenIntegrations = { page = SettingsPage.INTEGRATIONS },
-            onOpenAi = { page = SettingsPage.AI },
+            onOpenPlayback = { page = SettingsPage.PLAYBACK },
             onOpenPlaylists = onOpenPlaylists,
             onOpenManual = onOpenManual,
             onOpenOnboarding = onOpenOnboarding,
@@ -159,7 +160,7 @@ fun SettingsScreen(
             onBack = { page = SettingsPage.MAIN }
         )
 
-        SettingsPage.AI -> AiSubmenuScreen(
+        SettingsPage.PLAYBACK -> OptionalPlaybackUi.SettingsPage(
             viewModel = viewModel,
             language = language,
             isDark = isDark,
@@ -177,7 +178,7 @@ private fun SettingsMainPage(
     onOpenStatistics: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenIntegrations: () -> Unit,
-    onOpenAi: () -> Unit,
+    onOpenPlayback: () -> Unit,
     onOpenPlaylists: () -> Unit,
     onOpenManual: () -> Unit,
     onOpenOnboarding: () -> Unit,
@@ -263,13 +264,9 @@ private fun SettingsMainPage(
             }
         }
 
-        item {
-            SettingsSection(
-                title = Strings.get("settings_section_playback", language),
-                palette = palette
-            )
-            SettingsCard(palette = palette) {
-                AiSettingsRow(viewModel, language, palette, onClick = onOpenAi)
+        if (OptionalPlaybackUi.hasSettings) {
+            item {
+                OptionalPlaybackUi.SettingsGroup(viewModel, language, palette, onOpenPlayback)
             }
         }
 

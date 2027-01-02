@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.Track
 import com.example.ui.CoachMarkTour
 import com.example.ui.Logger
+import com.example.ui.OptionalPlaybackUi
 import com.example.ui.PlaybackTurntableDeck
 import com.example.ui.components.GlassDock
 import com.example.ui.components.LibraryHeader
@@ -65,10 +66,11 @@ class CompactPlayerTest {
             }
         }
         val search = rule.onNodeWithTag("search_input").fetchSemanticsNode().boundsInRoot
-        val ai = rule.onNodeWithTag("ai_button").fetchSemanticsNode().boundsInRoot
+        val modeButton = if (OptionalPlaybackUi.hasSettings) "ai_button" else "play_shuffle"
+        val mode = rule.onNodeWithTag(modeButton).fetchSemanticsNode().boundsInRoot
         val dock = rule.onNodeWithTag("dock").fetchSemanticsNode().boundsInRoot
         assertTrue(dock.height <= with(rule.density) { 90.dp.toPx() })
-        assertEquals(search.center.y, ai.center.y, 1f)
+        assertEquals(search.center.y, mode.center.y, 1f)
         assertTrue(dock.top - search.bottom >= search.height * 2)
         capture("landscape")
         rule.runOnIdle { tour = true }
@@ -90,7 +92,8 @@ class CompactPlayerTest {
             }
         }
         rule.onNodeWithTag("search_input").assertWidthIsAtLeast(160.dp).assertTextContains(query)
-        rule.onNodeWithTag("ai_button").assertIsDisplayed().assertWidthIsAtLeast(48.dp)
+        val modeButton = if (OptionalPlaybackUi.hasSettings) "ai_button" else "play_shuffle"
+        rule.onNodeWithTag(modeButton).assertIsDisplayed().assertWidthIsAtLeast(48.dp)
         rule.onNodeWithTag("change_folder_button").assertIsDisplayed()
         rule.onNodeWithContentDescription(com.example.ui.Strings.get("logs_clear_search", "Russian")).performClick()
         rule.runOnIdle { assertTrue(query.isEmpty()) }

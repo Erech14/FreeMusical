@@ -60,7 +60,6 @@ import com.example.data.Track
 import com.example.data.formatDuration
 import com.example.player.MusicViewModel
 import com.example.player.PlaybackService
-import com.example.player.localai.EmbeddingIndex
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.util.SmartImageLoader
@@ -69,7 +68,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -310,31 +308,10 @@ fun MainScreen(
     }
     val libraryOpen = selectedTab == 0 && selectedFolderUri != null
     val overlayLibrary = libraryOpen && tracks.isNotEmpty()
-    ListeningModeTransition(showAiPlayer, glass, aiPlayer = { artMotion ->
-        val fallback by viewModel.isAiFallbackActive.collectAsStateWithLifecycle()
-        val progress = EmbeddingIndex.progress.collectAsStateWithLifecycle()
-        val noReadyTracks by remember(progress) { derivedStateOf { progress.value.ready == 0 } }
-        AiListeningScreen(
-            track = currentTrack,
-            artwork = rememberSmartCover(currentTrack, detailed = true),
-            isPlaying = isPlaying,
-            position = viewModel.currentPosition,
-            beats = remember(viewModel, currentTrack) {
-                currentTrack?.let(viewModel::beatWindows) ?: emptyFlow()
-            },
-            duration = duration,
-            hasTracks = tracks.isNotEmpty(),
-            fallback = if (fallback || noReadyTracks) aiFallbackLabel(language, isShuffleEnabled) else null,
-            error = mediaError,
-            glass = glass,
-            language = language,
-            onPlayPause = viewModel::togglePlayPause,
-            onNext = viewModel::playNext,
-            onCollapse = { aiCollapsed = true },
-            modifier = modifier,
-            artMotion = artMotion
-        )
-    }) {
+    PlaybackModeContent(
+        showAiPlayer, viewModel, currentTrack, isPlaying, duration, tracks.isNotEmpty(),
+        isShuffleEnabled, mediaError, glass, language, { aiCollapsed = true }, modifier
+    ) {
         val backdrop = rememberLiquidBackdrop(showFloatingChrome || overlayLibrary)
         val tracksUnderHeader by remember(homeListState) {
             derivedStateOf { homeListState.canScrollBackward }
@@ -1245,14 +1222,14 @@ fun BottomPlayBar(
             contentAlignment = Alignment.Center
         ) {
             if (track != null) ArtworkImage(track, Modifier.fillMaxSize())
-            else Icon(Icons.Default.AutoAwesome, null, tint = glass.amber)
+            else OptionalPlaybackUi.PlaceholderIcon(glass)
         }
         Spacer(modifier = Modifier.width(12.dp))
         Column(
             modifier = Modifier.weight(1f)
         ) {
             Text(
-                text = track?.let { it.title.ifBlank { it.fileName } } ?: Strings.get("ai_button", language),
+                text = track?.let { it.title.ifBlank { it.fileName } } ?: OptionalPlaybackUi.buttonLabel(language).orEmpty(),
                 color = titleColor,
                 style = MaterialTheme.typography.titleMedium,
                 fontSize = 15.sp,
@@ -1261,7 +1238,7 @@ fun BottomPlayBar(
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = track?.artist?.ifBlank { Strings.get("artist_unknown", language) } ?: Strings.get("ai_ready", language),
+                text = track?.artist?.ifBlank { Strings.get("artist_unknown", language) } ?: OptionalPlaybackUi.placeholderSubtitle(language),
                 color = artistColor,
                 fontSize = 13.sp,
                 lineHeight = 17.sp,

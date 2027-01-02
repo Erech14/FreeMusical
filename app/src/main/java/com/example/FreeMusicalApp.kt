@@ -2,7 +2,7 @@ package com.example
 
 import android.app.Application
 import com.example.player.ListeningStatsManager
-import com.example.player.RecommenderManager
+import com.example.player.PlaybackRecommendations
 import com.example.player.TrackApiConfig
 import com.example.ui.Logger
 
@@ -24,10 +24,6 @@ class FreeMusicalApp : Application() {
         } catch (e: Exception) {
             Logger.error("Не удалось применить настройки интеграций", e, "App")
         }
-        try {
-            RecommenderManager.init(this)
-        } catch (e: Exception) {
-            Logger.error("Не удалось инициализировать AI-рекомендатель", e, "App")
-        }
+        PlaybackRecommendations.init(this)
     }
 }

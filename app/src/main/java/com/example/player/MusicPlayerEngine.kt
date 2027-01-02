@@ -7,12 +7,9 @@ import android.media.MediaPlayer
 import android.media.session.PlaybackState
 import android.net.Uri
 import com.example.data.Track
-import com.example.player.localai.Choice
-import com.example.player.localai.EmbeddingIndex
 import com.example.ui.Logger
 import com.example.util.SmartImageLoader
 import java.util.UUID
-import music.ai.v4.RLRecommender.Outcome
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,6 +19,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+internal interface PlaybackSelection { val track: Track }
 
 object MusicPlayerEngine {
     private var mediaPlayer: MediaPlayer? = null
@@ -38,8 +37,6 @@ object MusicPlayerEngine {
 
     private val _currentPosition = MutableStateFlow(0L)
     val currentPosition: StateFlow<Long> = _currentPosition.asStateFlow()
-    private val _playbackTick = MutableStateFlow<PlaybackTick?>(null)
-    internal val playbackTick = _playbackTick.asStateFlow()
 
     private val _duration = MutableStateFlow(0L)
     val duration: StateFlow<Long> = _duration.asStateFlow()
@@ -56,7 +53,7 @@ object MusicPlayerEngine {
     private var currentPlayingIndex: Int = -1
 
     private var episodeId: String? = null
-    private var selectedChoice: Choice? = null
+    private var selectedChoice: PlaybackSelection? = null
     private var prepared = false
     private var transition: Job? = null
 
@@ -86,7 +83,7 @@ object MusicPlayerEngine {
     }
 
     fun toggleShuffle() {
-        if (RecommenderManager.isAiSessionActive()) return
+        if (PlaybackRecommendations.isSessionActive()) return
         _isShuffleEnabled.value = !_isShuffleEnabled.value
         rebuildPlayingList(maintainPlayback = true)
         Logger.info("Режим воспроизведения: ${if (_isShuffleEnabled.value) "SHUFFLE" else "SEQUENTIAL"}", "Player")
@@ -116,7 +113,7 @@ object MusicPlayerEngine {
     }
 
     fun playTrack(context: Context, track: Track) {
-        if (RecommenderManager.isAiSessionActive()) return
+        if (PlaybackRecommendations.isSessionActive()) return
         initMediaSessionIfNeeded(context)
         // Ensure track is in playing catalog
         _hasMediaError.value = null
@@ -136,7 +133,7 @@ object MusicPlayerEngine {
     }
 
     private fun startPlayback(
-        context: Context, track: Track, choice: Choice? = null,
+        context: Context, track: Track, choice: PlaybackSelection? = null,
         reason: PlaybackEnd = PlaybackEnd.TRACK_SELECTED
     ) {
         endListening(reason)
@@ -202,7 +199,7 @@ object MusicPlayerEngine {
 
             player.setOnCompletionListener { mp ->
                 if (mediaPlayer !== mp || episodeId == null) return@setOnCompletionListener
-                advance(context, Outcome.COMPLETED)
+                advance(context, PlaybackEnd.COMPLETED)
             }
 
             player.setOnErrorListener { mp, what, extra ->
@@ -255,7 +252,7 @@ object MusicPlayerEngine {
         val player = mediaPlayer
         if (player == null) {
             if (playingList.isNotEmpty()) {
-                if (RecommenderManager.isAiSessionActive()) advance(context, null)
+                if (PlaybackRecommendations.isSessionActive()) advance(context, null)
                 else playTrack(context, playingList.first())
             }
             return
@@ -324,7 +321,7 @@ object MusicPlayerEngine {
         val uuid = UUID.randomUUID().toString()
         episodeId = uuid
         ListeningStatsManager.started(uuid, track, _duration.value, playbackPosition())
-        RecommenderManager.started(uuid, track, selectedChoice)
+        PlaybackRecommendations.started(uuid, track, selectedChoice)
         selectedChoice = null
     }
 
@@ -333,15 +330,15 @@ object MusicPlayerEngine {
         transition = null
     }
 
-    fun playNext(context: Context) = advance(context, Outcome.SKIPPED)
+    fun playNext(context: Context) = advance(context, PlaybackEnd.NEXT)
 
-    private fun advance(context: Context, outcome: Outcome?) {
+    private fun advance(context: Context, outcome: PlaybackEnd?) {
         if (transition != null) return
         val uuid = episodeId
         val current = _currentTrack.value.takeIf { prepared }
         val position = if (uuid == null) 0L else playbackPosition()
-        endListening(if (outcome == Outcome.COMPLETED) PlaybackEnd.COMPLETED else PlaybackEnd.NEXT, position)
-        val request = RecommenderManager.advance(uuid, current, outcome, position)
+        endListening(outcome ?: PlaybackEnd.NEXT, position)
+        val request = PlaybackRecommendations.advance(uuid, current, outcome, position)
         if (playingList.isEmpty()) {
             if (prepared && mediaPlayer?.isPlaying == true) mediaPlayer?.pause()
             stopProgressTracker()
@@ -350,7 +347,7 @@ object MusicPlayerEngine {
             updateMediaSessionState(PlaybackState.STATE_PAUSED)
             return
         }
-        if (request == null || !RecommenderManager.isAiSessionActive()) {
+        if (request == null || !PlaybackRecommendations.isSessionActive()) {
             playInOrder(context)
             return
         }
@@ -361,11 +358,11 @@ object MusicPlayerEngine {
         transition = scope.launch {
             val choice = request.await()
             transition = null
-            if (mediaPlayer !== player || !RecommenderManager.isAiSessionActive()) return@launch
+            if (mediaPlayer !== player || !PlaybackRecommendations.isSessionActive()) return@launch
             val candidate = choice?.track
-            val index = if (candidate == null || EmbeddingIndex.entries.value[candidate.uriString]?.track != candidate)
+            val index = if (candidate == null || !PlaybackRecommendations.isAvailable(candidate))
                 -1 else playingList.indexOf(candidate)
-            RecommenderManager.markFallback(index < 0)
+            PlaybackRecommendations.markFallback(index < 0)
             if (index >= 0) {
                 currentPlayingIndex = index
                 startPlayback(context, playingList[index], choice)
@@ -384,19 +381,19 @@ object MusicPlayerEngine {
         startPlayback(context, playingList[index])
     }
 
-    private fun playbackFailed(context: Context, track: Track, choice: Choice?) {
+    private fun playbackFailed(context: Context, track: Track, choice: PlaybackSelection?) {
         endListening(PlaybackEnd.PLAYBACK_ERROR, _currentPosition.value)
         prepared = false
         selectedChoice = null
-        EmbeddingIndex.unavailable(track.uriString)
-        if (choice != null && RecommenderManager.isAiSessionActive()) {
-            RecommenderManager.markFallback(true)
+        PlaybackRecommendations.unavailable(track.uriString)
+        if (choice != null && PlaybackRecommendations.isSessionActive()) {
+            PlaybackRecommendations.markFallback(true)
             playInOrder(context, exclude = track.uriString)
         }
     }
 
     fun playPrevious(context: Context) {
-        if (RecommenderManager.isAiSessionActive() || playingList.isEmpty()) return
+        if (PlaybackRecommendations.isSessionActive() || playingList.isEmpty()) return
 
         currentPlayingIndex = if (currentPlayingIndex <= 0) {
             playingList.size - 1
@@ -412,7 +409,7 @@ object MusicPlayerEngine {
     }
 
     fun seekTo(positionMs: Long) {
-        if (RecommenderManager.isAiSessionActive()) return
+        if (PlaybackRecommendations.isSessionActive()) return
         mediaPlayer?.let { player ->
             try {
                 player.seekTo(positionMs.toInt())
@@ -434,7 +431,7 @@ object MusicPlayerEngine {
                 mediaPlayer?.let { player ->
                     if (player.isPlaying) {
                         val pos = player.currentPosition.toLong()
-                        _playbackTick.value = _currentTrack.value?.let { PlaybackTick(it, pos, System.nanoTime()) }
+                        PlaybackRecommendations.tick(_currentTrack.value, pos)
                         _currentPosition.value = pos
                         episodeId?.let { ListeningStatsManager.progressUpdated(it, pos) }
                     }
@@ -447,13 +444,13 @@ object MusicPlayerEngine {
     private fun stopProgressTracker() {
         progressJob?.cancel()
         progressJob = null
-        _playbackTick.value = null
+        PlaybackRecommendations.tick(null, 0L)
     }
 
     fun startAiPlayback(context: Context) {
-        if (RecommenderManager.isAiSessionActive()) return
-        RecommenderManager.startSession()
-        if (!RecommenderManager.isAiSessionActive()) return
+        if (PlaybackRecommendations.isSessionActive()) return
+        PlaybackRecommendations.startSession()
+        if (!PlaybackRecommendations.isSessionActive()) return
         updateMediaSessionState()
         if (mediaPlayer == null && playingList.isNotEmpty()) {
             advance(context, null)
@@ -461,16 +458,16 @@ object MusicPlayerEngine {
     }
 
     fun stopAiPlayback() {
-        if (!RecommenderManager.isAiSessionActive()) return
+        if (!PlaybackRecommendations.isSessionActive()) return
         if (transition != null) pause()
-        RecommenderManager.stopSession()
+        PlaybackRecommendations.stopSession()
         updateMediaSessionState()
     }
 
     fun resetAiLearning() {
         if (transition != null) pause()
         selectedChoice = null
-        RecommenderManager.reset()
+        PlaybackRecommendations.reset()
     }
 
     private var appContext: Context? = null
@@ -655,7 +652,7 @@ object MusicPlayerEngine {
         // методах плеера нужны и при обычной очереди на время подготовки индекса.
         var actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
             PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT
-        if (!RecommenderManager.isAiSessionActive()) {
+        if (!PlaybackRecommendations.isSessionActive()) {
             actions = actions or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO
         }
         session.setPlaybackState(

@@ -84,3 +84,5 @@ interface EmbeddingDao {
     @Query("DELETE FROM track_embeddings WHERE uriString = :uri")
     suspend fun deleteByUri(uri: String)
 }
+
+internal typealias LibraryCacheRecord = TrackEmbedding
